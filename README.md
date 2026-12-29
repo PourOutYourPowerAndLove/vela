@@ -5,10 +5,7 @@
 <br>
 
 [![License: GPL-3.0](https://img.shields.io/badge/license-GPL--3.0-blue)](LICENSE)
-[![Platform: armadaOS](https://img.shields.io/badge/platform-armadaOS-16324a)](#supported-devices)
-[![Chip: Snapdragon handhelds](https://img.shields.io/badge/chip-Snapdragon%208%20Gen%202%20%7C%208%20Gen%203%20%7C%208%20Elite-38bdf8)](#supported-devices)
 [![Release](https://img.shields.io/github/v/release/zrprod9-cmyk/vela?color=2ea043)](../../releases/latest)
-[![Decky plugin](https://img.shields.io/badge/Decky-plugin-8a5cf6)](https://github.com/SteamDeckHomebrew/decky-loader)
 
 <a href="https://buymeacoffee.com/zrprod9"><img src="https://img.shields.io/badge/Buy%20me%20a%20coffee-zrprod9-FFDD00?style=for-the-badge&logo=buymeacoffee&logoColor=black" alt="Buy me a coffee"></a>
 
@@ -16,154 +13,80 @@
 
 </div>
 
-**Vela** is an open-source [Decky Loader](https://github.com/SteamDeckHomebrew/decky-loader) plugin for **armadaOS** on Snapdragon handhelds. It brings **FSR 4 AI upscaling**, **2× / 3× / 4× NPU Frame Generation**, and a **Universal NPU Upscaler** to your PC games, running the heavy neural networks on your handheld's dedicated **Hexagon NPU** so the GPU stays free to render the game.
-
-- **Games with DLSS, FSR 2/3, or XeSS** (DirectX 12, DirectX 11, and Vulkan): swap in **FSR 4**, **FSR 4 Fast**, **FSR 3**, or **SGSR 2**, and switch models live while playing.
-- **Games without any built-in upscaler** (indies, JRPGs, classics, older PC games): sharpen `540p`, `720p`, or `800p` straight to crisp `1080p`, `1200p`, or `1440p` on the NPU with higher FPS and lower battery draw.
-- **Stack FrameGen on top**: multiply smoothness (`2×`, `3×`, `4×`, `Auto`, or `Target 60 / 90 / 120 / 144 FPS`) with built-in HUD protection and VRR OLED pacing.
+**Vela** is an open-source set of Vulkan layers and a daemon that provides **Upscaling** and **Frame Generation** for **Qualcomm Snapdragon SoCs on Linux & Android** utilizing the Hexagon NPU.
+Windows is not officially supported. This README.MD is very TODO.
 
 ---
 
-## Games with Built-in Upscalers
+## Supported SoCs
+Below is a current list of Supported and Working SoCs as well as the current working state when using with Vela. Listed with them
+is the recommended cDSP firmware versions, fastrpc shell, and hexagon DSP runtime libraries and binaries needed.
+Assume unlisted SoCs are unsupported.
 
-Running FSR 4 on a handheld GPU alone overloads the graphics chip (`17.1 FPS` in *Cyberpunk 2077*). Offloading FSR 4 to the **Hexagon NPU** jumps straight to **`24.6-25.5 FPS`** (`+44-50%` faster than GPU FSR 4, `+63-69%` faster than Native 1080p) with near-native clarity that cleanly beats built-in FSR 3.1.
-
-<p align="center">
-  <a href="docs/compare-cyberpunk.png">
-    <img src="docs/compare-cyberpunk.png" alt="Cyberpunk 2077 on Retroid Pocket 6: Native 1080p vs Built-in FSR 3.1 vs Vela FSR 4 on Hexagon NPU" width="100%">
-  </a>
-  <br>
-  <sub><b>Cyberpunk 2077</b> on Retroid Pocket 6 (1080p built-in benchmark, 360p -> 1080p upscaled, true 1:1 crops; click for full size).</sub>
-</p>
-
-| Mode (Cyberpunk 2077, 1080p) | Render -> Output | Avg FPS | Median FPS | 1% Low | System Power* | Visual & Smoothness Notes |
+| SoC Name | Working? | fastrpc | cDSP version | Hexagon Version | NPU TOPS | GPU |
 | :--- | :--- | ---: | ---: | ---: | ---: | :--- |
-| **Native 1080p** (Vela Off) | `1920×1080` | `15.1 FPS` | `15.2` | `10.4` | `7.4 W` | Sharp baseline, too heavy for handheld play |
-| **FSR 4 on GPU** *(No NPU)* | `640×360 -> 1080p` | `17.1 FPS` | `17.2` | `12.4` | `8.2 W` | GPU overloaded by neural network (`+13%` only) |
-| **Built-in FSR 3.1** *(GPU)* | `640×360 -> 1080p` | `25.6 FPS` | `28.0` | `15.6` | `8.1 W` | Fast, but blurry text and shimmering edges |
-| **Vela FSR 4** *(Hexagon NPU)* | `640×360 -> 1080p` | **`24.6 FPS`** | `27.4` | `14.1` | `8.4 W` | **`+44%` over GPU FSR 4**, near-native sharpness |
-| **Vela FSR 4 Fast** *(Hexagon NPU)* | `640×360 -> 1080p` | **`25.5 FPS`** | **`28.7`** | **`15.6`** | **`8.1 W`** | **`+50%` over GPU FSR 4**, matches FSR 3.1 speed |
-| **Vela FSR 4 Fast + FrameGen 2×** *(NPU)* | `640×360 -> 1080p` | **`48.2 FPS`** | **`51.2`** | `15.3 base` | **`8.3 W`** | **`3.2×` smoother than Native** for just `+0.15 W` |
-
-<sub>*Measured directly on Retroid Pocket 6 (Snapdragon 8 Gen 2, armadaOS, screen backlight off). Add ~1.5 W for typical OLED screen brightness.</sub>
-
----
-
-## NPU Frame Generation
-
-<p align="center">
-  <img src="docs/banner-framegen.png" alt="Vela NPU Frame Generation: 2x, 3x, 4x and Target FPS on Hexagon NPU" width="100%">
-</p>
-
-Vela generates intermediate frames directly on the **Hexagon NPU** in ~2.7 ms while your GPU renders the game:
-
-- **Flexible multipliers**: choose **2×**, **3×**, **4×**, **Auto** (automatically steps down under load), or **Target FPS** (`60`, `90`, `120`, or `144 FPS` with smooth fractional pacing).
-- **HUD Shield**: protects crosshairs, minimaps, subtitles, and menus so text stays crisp during fast camera pans.
-- **VRR OLED & HDR ready**: smooth pacing on 60, 90, 120, and 144 Hz panels with HDR10 support and a built-in **Base FPS Cap** (such as `30 + 2× = 60` or `40 + 2× = 80`) for steady frame times and lower heat.
-- **Live toggle**: turn FrameGen on or off mid-game without restarting, and stack it with either **FSR 4** or **Universal NPU Upscale**.
-
----
-
-## Games Without Built-in Upscalers
-
-<p align="center">
-  <img src="docs/banner-universal.png" alt="Vela Universal NPU Upscaling for games without DLSS, FSR, or XeSS" width="100%">
-</p>
-
-Thousands of indie games, JRPGs, classics, and older PC titles have no upscaler setting at all. With **Vela Universal NPU Upscale**, you can render the game at `540p`, `720p`, or `800p` to multiply FPS and cut power draw, while the Hexagon NPU reconstructs sharp `1080p`, `1200p`, or `1440p` edges in real time.
-
-<p align="center">
-  <a href="docs/compare-universal.png">
-    <img src="docs/compare-universal.png" alt="TUNIC real 3D Overworld on Retroid Pocket 6: Native 1080p vs 540p GPU stretch vs Vela Universal NPU" width="100%">
-  </a>
-  <br>
-  <sub><b>TUNIC</b> live 3D Overworld on Retroid Pocket 6 (no built-in upscaler, 540p -> 1080p true 1:1 crops; click for full size).</sub>
-</p>
-
-| Mode (TUNIC, Real 3D Overworld, 1080p) | Render -> Output | Measured FPS | vs Native | NPU Time | Result |
-| :--- | :--- | ---: | ---: | ---: | :--- |
-| **Native 1080p** (Vela Off) | `1920×1080` | `58.9 FPS` | Baseline | - | Sharp baseline, dips below 60 FPS (`7.8 W`) |
-| **540p GPU Stretch** (Vela Off) | `960×540 -> 1080p` | `79.9 FPS` | `+36%` | - | Fast (`5.4 W`), but noticeably soft stairs, fox & grass |
-| **Vela Universal Upscale** *(Quality, NPU)* | `960×540 -> 1080p` | **`75.5 FPS`** | **`+28%`** | **`3.96 ms`** | **Cruises above 60 FPS with near-native 1080p sharpness** |
-
-<sub>Measured live end-to-end on Retroid Pocket 6 in TUNIC's 3D Overworld beach scene with identical camera (`0.24 ms` average NPU wait).</sub>
+| **Snapdragon 7 Gen 4** | `Yes` | 'latest' | `?` | `Gen 3 v73` | `24TOPS' | Adreno 722 |
+| **Snapdragon 8 Gen 1** | `Yes` | 'latest' | `?` | `Gen 1 v69` | `32TOPS' | Adreno 730 |
+| **Snapdragon 8 Gen 2** | `Yes` | 'latest' | `?` | `Gen 2 v73` | `40TOPS' | Adreno 740 |
+| **Snapdragon 8 Gen 3** | `Yes` | 'latest' | `?` | `Gen 3 v75` | `50TOPS' | Adreno 750 |
+| **Snapdragon 8 Elite** | `Yes` | 'latest' | `?` | `Gen 4 v79` | `75TOPS' | Adreno 830 |
+| **Snapdragon 8 Gen 5** | `Yes` | 'latest' | `?` | `Gen 5 v81` | `80TOPS' | Adreno 829 |
+| **Snapdragon 8 Elite Gen 5** | `Yes` | 'latest' | `?` | `Gen 5 v81` | `80TOPS' | Adreno 840 |
+| **Snapdragon 8 Elite Gen 6** | `Yes` | 'latest' | `?` | `Gen 6 v83?` | `120TOPS?' | Adreno 845 |
+| **Snapdragon 8 Elite Extreme Gen 6** | `Yes` | 'latest' | `?` | `Gen 6 v83?` | `120TOPS?' | Adreno 850 |
+| **Snapdragon X1 Elite** | `Yes` | 'latest' | `?` | `Gen 4 v79` | `45TOPS' | Adreno X1 series |
+| **Snapdragon X2 Plus/Elite Platform** | `Yes` | 'latest' | `?` | `Gen 5 v81` | `80TOPS' | Adreno X2 series |
 
 ---
 
 ## Performance and Battery Life
+Measured on an X2 Elite, the NPU will ever consume at most 5W when pushed hard running CuNNy8x32 using relatively high-resolution(1440x900->2880x1800) frames at uncapped framerates.
+On average, with CuNNy4x32 and the same resolution at uncapped framerates, that drops to 2.2W. QuickSRNet alone might drop this even further since it runs faster.
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/perf-dark.svg">
-  <source media="(prefers-color-scheme: light)" srcset="docs/perf-light.svg">
-  <img alt="Real hardware FPS and Hexagon NPU speed on Retroid Pocket 6" src="docs/perf-light.svg" width="100%">
-</picture>
+On its own, the NPU being active will increase power consumption if the GPU and CPU is working as hard as it did with the NPU being inactive and the Vela layer off.
+The first thing you can and should do to improve power consumption if you haven't already is cap the framerate at your refresh rate. The GPU does not have to work any harder than it should for frames
+that won't be displayed.
 
-<br>
+The second thing you should do is further more cap the GPU clocks just to where it can maintain the framerate consistently and continue delivering stable frame-times, that way when the GPU does do work, it draws substantially less power
+doing so and doesn't ramp up the voltage rails. 
+This is important as Adreno GPUs on the MSM kernel driver, i.e. on Linux, use a simple on-demand power governor to regulate the GPU clocks. When the GPU gets pushed with 3D workloads, the kernel driver will ramp clocks up to the maximum and hold them there.
+This is nice for consistent frametimes, but keeping them at max clocks reduces battery life. Force the clocks at just what you need, say on an Adreno 830(8 Elite) the clocks boost to 1.1GHz on load, but the game with the given framerate cap can run just as well when clocks are capped to 0.650Hz or 650MHz. 
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/battery-dark.svg">
-  <source media="(prefers-color-scheme: light)" srcset="docs/battery-light.svg">
-  <img alt="System power draw and battery efficiency on Retroid Pocket 6" src="docs/battery-light.svg" width="100%">
-</picture>
+Combine these two things on top of using Vela, and you get massive power-savings in return with very little drawback if configured properly. The image quality is very very close native if not indiscernible in best cases while games perform substantially better.
 
-- **Real NPU speedup**: in *Cyberpunk 2077*, running FSR 4 on the Hexagon NPU delivers **`+44%` to `+50%` higher FPS** than running FSR 4 on the GPU (`17.1 -> 24.6-25.5 FPS`) at the same or lower power draw (`8.1 W` vs `8.2 W`).
-- **Tiny FrameGen power overhead**: enabling 2× NPU FrameGen raises perceived smoothness from `25.5` to `48.2 FPS` for just **`+0.15 W`**, reaching **`2.85×` more smoothness per Watt** than Native 1080p.
-- **Built-in handheld power savers**: choose **Eco / Auto / Performance** NPU power modes right from Quick Access, let **Auto-Eco** kick in automatically below `25%` battery, and rely on automatic idle NPU sleep (`~1.7 W` standby) between games.
+If input-lag ever becomes an issue for whatever reason, I suggest to try enabling Mesa's built-in anti-lag layer, or using https://github.com/Korthos-Software/low_latency_layer. The latter is a drop-in low-latency layer that provides extensions
+as well as Nvidia GPU spoofing to allow you to use Nvidia Reflex/AMD Anti-Lag supplied by games, with the layer taking over and helping you out with an input latency reduction.
 
 ---
 
 ## Key Features
-
-| | |
-|---|---|
-| **FSR 4 & FSR 4 Fast on the NPU** <br> Full AMD FSR 4 quality running on the Hexagon NPU in 2-3.7 ms, leaving the GPU free for your game. | **2× / 3× / 4× & Target FPS FrameGen** <br> Smooth AI frame generation with Auto mode, Target 60/90/120/144 FPS, HUD protection, HDR10, and VRR OLED pacing. |
-| **Universal Upscale (Light / Balanced / Quality)** <br> Crisp 0 ms 1080p edge smoothing (**Light**) and NPU AI upscaling (**Balanced** & **Quality**) for games with no built-in upscaler on both 16:9 and 16:10 displays up to 1440p. | **Battery & Thermal Controls** <br> Live NPU Power Modes (Eco / Auto / Performance), Auto-Eco below 25% battery, automatic idle sleep, and thermal throttling guard. |
-| **Live In-Game Switching** <br> Switch upscalers, internal grids, sharpness, or FrameGen while playing. Setting **Off** leaves your game folder completely untouched. | **Smart Advisor & Conflict Guard** <br> Detects conflicting launch options (external frame generators or FPS limiters) and offers one-click tuning tips in 11 languages. |
+TODO
 
 ---
 
 ## Upscaling Models
 
-| Model | Best For | Where It Runs | Notes |
+| Model | Best For | Description | Notes |
 | :--- | :--- | :--- | :--- |
-| **FSR 4** | Maximum sharpness & clarity | Hexagon NPU | Best overall image quality in DX12, DX11, and Vulkan games with DLSS / FSR / XeSS |
-| **FSR 4 Fast** | Best FPS + stacking with FrameGen | Hexagon NPU | Half the GPU cost of standard FSR 4 with smooth, stable edges |
-| **Universal Upscale (Light / Balanced / Quality)** | Games without DLSS / FSR / XeSS | GPU (Light) / Hexagon NPU | Crisp 1080p AA (**Light**) or NPU upscaling from 540p, 720p, or 800p to 1080p, 1200p, or 1440p |
-| **FSR 3** | GPU-only fallback | Adreno GPU | Works without the NPU package and on Snapdragon 865 handhelds |
-| **SGSR 2** | Lightest GPU upscaler | Adreno GPU | Minimal GPU cost for older chips or maximum headroom |
-| **Off** | Untouched game | Native | Cleanly removes Vela overlay on next launch |
+| **Off** | Playing games at Native resolution, untouched by neural upscaling | Native Resolution | Run Vela without the layer |
+| **QuickSRNet(qsr)** | For everything | QuickSRNet is an absolute demon at upscaling and retaining original details across the image. It provides the sharpest image yet and is the fastest NPU model on top of that. The downside is that unlike with CuNNy, it doesn't spend time reconstructing objects for the high-resolution output, pretty much focusing on replacing edging. 2x Upscaling for a lot of games looks very identical to Native, while 3x doesn't look half bad either while still retaining a lot of detail. | QuickSRNet-Medium are what most of the graphs use. QSR-small may be offered for smaller resolutions for use with weaker SoCs. |
+| **CuNNy** |  Fighting Games, Handhelds, Cel-Shaded games | Model trained originally on upscaling anime and cartoons excels as reconstructing objects in the foreground. Really good at reconstructing objects in the foreground to very close to native-counterparts with smooth contours. Tends to blend and smear together smaller tinier details as they go off into the distance, though it is subtle and for smaller displays like on handhelds, this effect might not even be noticeable | Cunny4x32 by default, Cunny8x32 enables a substantially more expensive model that further enhances image reconstruction quality |
+| **Super-Efficient Super Resolution(sesr)** | Un(der)explored alternative to QuickSRNet | I need to rebuild and tune the sesr graphs the same way I did to qsr to see how it stands out | Slightly heavier runtime cost than qsr, but SESR-xl should theoretically provide better quality if qsr-medium is not enough for even marginally higher runtime cost than sesr itself. |
 
----
-
-## Supported Devices
-
-| Device | Chip | Status |
-| :--- | :--- | :--- |
-| **Retroid Pocket 6** | Snapdragon 8 Gen 2 | Fully supported: FSR 4, Universal NPU Upscale & FrameGen |
-| **AYN Odin 2 / Mini / Portal / Thor** | Snapdragon 8 Gen 2 | Fully supported (same chip as Retroid Pocket 6) |
-| **Lenovo Legion Tab Gen 3 & 8 Gen 3 handhelds** | Snapdragon 8 Gen 3 | Supported: FSR 4, Universal NPU Upscale & FrameGen |
-| **AYN Odin 3 & 8 Elite handhelds** | Snapdragon 8 Elite | Supported: FSR 4, Universal NPU Upscale & FrameGen (including Ultra FG) |
-| **Snapdragon 8 Elite Gen 5 devices** | Snapdragon 8 Elite Gen 5 | Experimental: FSR 4, Universal NPU Upscale & FrameGen |
-| **Retroid Pocket 5 / Mini** | Snapdragon 865 | GPU upscaling (FSR 3 & SGSR 2; no Hexagon NPU FSR 4) |
-
-Requires **armadaOS** with **Decky Loader**.
 
 ---
 
 ## Install
-
+EXTREMELY TODO HERE SON
 > [!TIP]
-> On the latest **armadaOS**, both the Vela plugin and the NPU package install directly from the Vela Quick Access panel with **one click and no password**.
-
+> 
 ### 1. Install the Vela Plugin
 - Install or update Vela from **DeckyHub / Armada Store** when available, or:
   1. Download `vela-<version>.zip` from the [latest release](../../releases/latest).
   2. In Decky: gear icon -> **Developer** (turn Developer Mode on) -> **Install Plugin from ZIP File** -> pick the zip.
   3. Open Quick Access -> **Vela**.
 
-### 2. Install the NPU Package (Recommended)
-Unlocks **FSR 4 on the NPU**, **Universal NPU Upscale**, and **FrameGen**:
-
+### 2. Use the install script for Vela
 - **On latest armadaOS:** open Quick Access -> **Vela** -> **System** -> press **Install NPU** (one click, no sudo password required).
 - **Or via Konsole** (Desktop mode, with no game running):
 
@@ -177,7 +100,6 @@ curl -fsSL https://github.com/zrprod9-cmyk/vela/releases/latest/download/install
 <summary><b>How to use, update, and uninstall</b></summary>
 
 - **Quick start:** select a game in Steam -> open Quick Access -> **Vela** -> pick **FSR 4** / **FSR 4 Fast** (or **Universal NPU** for games without DLSS/FSR/XeSS). Restart the game once after enabling Vela for the first time; after that, settings switch live while playing.
-- **In-game upscaler setting:** choose the upscaler shown in Vela's hint (such as DLSS, XeSS, or FSR). For *Control*, *Resident Evil 4*, and *Deep Rock Galactic*, Vela configures this automatically.
 - **FrameGen tip:** turn off external FPS limiters (like MangoHud / Aparejo FPS lock) when using FrameGen, and use Vela's built-in **Base FPS Cap** or **Target FPS** instead.
 - **Update:** Vela checks for updates in the **System** tab and installs both plugin and NPU updates in one click.
 - **Remove cleanly:** set your games to **Off** in Vela (your game files are never modified on disk), then uninstall Vela from Decky.
@@ -188,40 +110,37 @@ curl -fsSL https://github.com/zrprod9-cmyk/vela/releases/latest/download/install
 
 ## How It Works
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/how-it-works-dark.svg">
-  <source media="(prefers-color-scheme: light)" srcset="docs/how-it-works-light.svg">
-  <img alt="How Vela offloads FSR 4, Universal Upscaling, and FrameGen to the Hexagon NPU" src="docs/how-it-works-light.svg" width="100%">
-</picture>
-
-Vela keeps all of its files in its own folder and mounts them only while your game is running, so your Steam install folders stay completely clean. If the NPU is ever busy or unavailable, Vela automatically falls back to the GPU so your game never freezes or crashes.
+TODO
 
 ---
 
 ## FAQ & Troubleshooting
 
 <details>
-<summary><b>Why run AI upscaling and FrameGen on the NPU?</b></summary>
+<summary><b>Why run upscaling and frame generation on the NPU, and not on the GPU as before?</b></summary>
 
-Running modern neural upscalers like FSR 4 directly on a handheld GPU steals GPU time from the game itself (in *Cyberpunk 2077*, GPU FSR 4 only reaches 17.1 FPS). Snapdragon handhelds include a dedicated Hexagon NPU designed specifically for neural networks, so Vela runs the AI there in parallel while the GPU focuses on rendering the game (jumping to 24.6-25.5 FPS, or 48.2 FPS with FrameGen).
+Running modern upscalers and frame-generation handheld GPU steals GPU time from the game itself. The GPU becomes occupied with having to run, typically a shader, or compute kernels to generate fake frames and supersampled frames while also having to render the game itself. Modern Snapdragon SoCs include a dedicated Hexagon™️ NPU designed to accelerate neural networks. So the solution is to delegate upscaling and frame generation to the NPU and run that in parallel with the GPU as it renders the game, giving you better performance and image quality as an end result.
 </details>
 
 <details>
 <summary><b>Does Vela work with games that have anti-cheat?</b></summary>
-
-Do not use upscaler injection in online multiplayer games with kernel anti-cheat. Vela automatically detects common anti-cheat systems and blocks injection to keep your account safe.
+  
+Currently, Vela(as in this downstream fork right now) does not use any hooks into the game or tamper with the binaries. It interjects game frames via a Vulkan layer, like mangohud, VkBasalt, lsfg-vk, etc.
+  
 </details>
 
 <details>
 <summary><b>Why shouldn't I use an external FPS limiter with FrameGen?</b></summary>
 
 External limiters like MangoHud or Aparejo cap the final framerate *after* FrameGen, which cuts the game's base framerate in half and disrupts frame pacing. Use Vela's built-in **Base FPS Cap** or **Target FPS** setting (or the game's own FPS cap) instead.
+
 </details>
 
 <details>
 <summary><b>How do I report a bug?</b></summary>
 
-Open Quick Access -> **Vela** -> **System** -> **Report a problem** -> choose what happened -> **Collect report** -> review the files -> **Send**. You'll get a code like **`VELA-XXXXXX`** that you can share when you [open an issue](../../issues/new/choose).
+TODO, this is changing as well
+
 </details>
 
 <details>
@@ -236,12 +155,16 @@ Once a day Vela can check GitHub for a newer release (sending only its version n
 
 Vela is open source under **GPL-3.0** (`plugin/`, `fork/`, `provider/`, `npu-layer/`, `npu/`). See [LICENSING.md](LICENSING.md) and [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for third-party licenses.
 
-- **OptiScaler** team ([optiscaler/OptiScaler](https://github.com/optiscaler/OptiScaler)) and **justradical / Sloptiscaler** ([justradical/Sloptiscaler](https://github.com/justradical/Sloptiscaler))
-- **AMD** (FSR 4, FSR 3, FidelityFX SDK) and **dvj5411/fsr4vk** ([dvj5411/fsr4vk](https://github.com/dvj5411/fsr4vk))
 - **funnyplanter/CuNNy** (LGPL-3.0) and **RIFE** pretrained open-source models
-- **Qualcomm** (SGSR 2, AI Engine Direct runtime)
+- **Qualcomm** (Snapdragon,QuickSRNet, AI Engine Direct runtime)
+- **ARM** (Super-Efficient Super Resolution)
 - **armadaOS** developers and **Decky Loader**
+- **Igalia Developers and Contractors** who worked to make the Freedreno and Turnip good
+- **Mesa developers and Contributors**  who also worked daily to provide the entire Mesa driver suite
+- **Valve** for their heavy investment and involvement of bringing gaming to Linux and funding various related ecosystems
+- **FEX** for making gaming on ARM64 Linux a reality
+- zrprod9/zabsik, the original creator of Vela. [buy him a coffee](https://buymeacoffee.com/zrprod9) ☕
 
-If Vela makes your handheld games look and run better, you can [buy me a coffee](https://buymeacoffee.com/zrprod9) ☕
+
 
 <sub>Vela is an independent community project. FSR is a trademark of AMD, Snapdragon and Hexagon are trademarks of Qualcomm, and DLSS is a trademark of NVIDIA. Vela is not affiliated with or endorsed by them.</sub>
