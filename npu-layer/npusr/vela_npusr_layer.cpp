@@ -83,50 +83,34 @@ static uint32_t computeNpusrPipeCacheBuildHash() {
 }
 
 static void pinWorkerOffPrimeCore() {
+//This should pin based on /sys/devices/system/cpu/cpu*/cpu_capacity
+//Saves all this compute time and makes it more readable
   static std::once_flag sOnce;
   static cpu_set_t sMask;
   static bool sValid = false;
   std::call_once(sOnce, []() {
     CPU_ZERO(&sMask);
-    long nCpu = sysconf(_SC_NPROCESSORS_CONF);
-    if (nCpu <= 1) return;
-    if (nCpu > CPU_SETSIZE) nCpu = CPU_SETSIZE;
-    unsigned long freqs[128] = {};
-    long lim = (nCpu < 128) ? nCpu : 128;
-    unsigned long maxFreq = 0, minFreq = ~0UL;
-    int validFreqs = 0;
-    for (long c = 0; c < lim; c++) {
-      char path[96];
-      snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%ld/cpufreq/cpuinfo_max_freq", c);
-      if (FILE* f = fopen(path, "r")) {
-        unsigned long khz = 0;
-        if (fscanf(f, "%lu", &khz) == 1 && khz > 0) {
-          freqs[c] = khz;
-          if (khz > maxFreq) maxFreq = khz;
-          if (khz < minFreq) minFreq = khz;
-          validFreqs++;
-        }
-        fclose(f);
-      }
+    if (sched_getaffinity(0, sizeof(cpuset), &cpuset) == 0) {
+    	char path[96];
+    	int current_core = 0;
+    	int biggest_capacity = 0;
+        for ( n = 0; n < CPU_COUNT(&cpuset) ; n++ ) {
+        	if ( biggest_capacity = 1024 )
+        		break;
+        	snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%ld/cpu_capacty", n);
+
+        	std::ifstream file(path);
+        	int capacity = 0;
+        	if ( file >> capacity ) {
+        		if ( capacity > biggest_capacity ) {
+        			biggest_capacity = capacity;
+        			current_core = n;
+        		}
+        	}
+        } 
+        CPU_SET(current_core, &sMask);
     }
-    int setCnt = 0;
-    if (validFreqs >= 2 && maxFreq > minFreq) {
-      for (long c = 0; c < lim; c++) {
-        if (freqs[c] > minFreq && freqs[c] < maxFreq) {
-          CPU_SET((int)c, &sMask);
-          setCnt++;
-        }
-      }
-      if (setCnt == 0) {
-        for (long c = 0; c < lim; c++) {
-          if (freqs[c] > 0 && freqs[c] < maxFreq) {
-            CPU_SET((int)c, &sMask);
-            setCnt++;
-          }
-        }
-      }
-    }
-    if (setCnt > 0) sValid = true;
+    
   });
   if (sValid) {
     pthread_setaffinity_np(pthread_self(), sizeof(sMask), &sMask);
