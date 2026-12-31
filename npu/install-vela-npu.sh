@@ -1,39 +1,34 @@
 #!/bin/sh
-# Vela NPU system part, package 46: lets Vela run FSR 4 / FSR 4 Fast / Universal NPU SR (CuNNy-4x24/4x32/8x32 2x & 1.5x SSAA incl. 1080p/1200p/1440p/1600p, QuickSRNet) & ML FrameGen 2.4 on the Hexagon NPU (Snapdragon 8 Gen 2, SM8550;
-# Snapdragon 8 Gen 3, SM8650; Snapdragon 8 Elite, SM8750, experimental; Snapdragon 8 Elite Gen 5, SM8850, experimental; Dragonwing Q-7790 / Retroid Pocket Duo, Q7790, experimental).
-# Needs sudo ONCE (it adds a system extension, a udev rule and system services). Run in Desktop mode -> Konsole, game closed:
-#   curl -fsSL https://github.com/zrprod9-cmyk/vela/releases/latest/download/install-vela-npu.sh | sudo sh
-# What it does:
-#   1. downloads vela-npu-sysext-38.raw (hardened NPU daemon with RT scheduling, SSR auto-recovery, rootless diag ring, Auto/Eco/Perf power modes, adaptive inter-frame HMX sleep, 18 zero-spill One-View v3 FSR 4 graphs incl. 1440p, 24 zero-spill Universal NPU SR graphs incl. 16:10/1440p CuNNy 4x32/8x32, and deduplicated ML FrameGen 2.4 graphs incl. MIT Practical-RIFE v4.15-lite 288/256/224 b23 & v4.25-lite b34_split across HTP v73/low4/v79/v81, 5 ANF graph families for HTP v73, quic/fastrpc, and the
-#      Qualcomm AI Engine Direct (QNN) runtime 2.47.0.260601, unmodified) and checks its sha256;
-#   2. reads the DSP shell and C++ runtime (3 files) read-only from your device's own dsp partition;
-#   3. installs both as systemd system extensions in /var/lib/extensions (with atomic rollback on failure), enables the
-#      NPU daemon, and checks each graph with a fixed input. Prints "Vela NPU: OK" or "Vela NPU: FAILED" + the reason.
-# Remove: uninstall-vela-npu.sh (same release). Options: --image/--local <local vela-npu-sysext-38.raw>, --force.
-# The image carries the QNN runtime (no SDK download); library search paths: /usr/lib64/vela-npu only; root:root, umask 022.
+# Installer for the Vela NPU stock graphs, QNN runtime libraries, and fastrpc shell. QNN SDK is not included.
 set -u
 umask 022
 export LC_ALL=C
-VER=46
-# TAG: the release that carries vela-npu-sysext-46.raw (the image is attached to that release as an asset)
+
+# TAG: Vela release tag for layer libraries and daemon
 TAG=v0.34.0
+# VER: Version for the release package of the graphs and runtime libraries that vela packages together
+VER=46
 BASE_URL="https://github.com/zrprod9-cmyk/vela/releases/download/$TAG"
 IMAGE=vela-npu-sysext-$VER.raw
 IMAGE_SHA256=0891175df6a0ff4c1ee582f23df83eb0ca7322e2d44c69e6cf413b1515010f1b
+
+#TODO: change this annoying quirk
 EXT=/var/lib/extensions
 QDIR=/var/lib/extensions/armada-vela-npu-qnn
+
 # One daemon serves all graphs (one cDSP session). The graphs are loaded on first use, so the check below loads each one in turn.
 UNIT=vela-npu.service
-GRAPHS="nf4_k1h nf4_k1h_360 nf4_k1h_450 nf4up_k1h nf4up_k1h_450 nf4up_k1h_360 nf4_exact nf4_k1h_452 nf4up_k1h_452 nf4_k1h_405 nf4up_k1h_405 nf4_k1h_400 nf4up_k1h_400 nf4_k1h_324 nf4up_k1h_324 nf4_k1h_270 nf4up_k1h_270 nf4_k1h_720_1440p"
-# Older packages: one unit per graph, or on-demand slots. All of these are stopped before the image is swapped.
-OLD_UNITS="vela-npu@nf4_exact.service vela-npu@nf4_k1h.service vela-npu@nf4_k1h_360.service vela-npu@nf4_k1h_450.service vela-npu@nf4up_k1h.service vela-npu@nf4up_k1h_450.service vela-npu@nf4up_k1h_360.service vela-npu-up.service"
+#all the graphs that vela checks, should not be entered here, just parse a directory instead containing the graphs. get rid of the .wpacks and just throw the .bin in a directory. if anything
+#let .wpacks be unpacked locally if you really wnat to ship those like that
+GRAPHS=""
+
 # DSP files from the device's dsp partition (/cdsp/<name>): the hashes of the tested Retroid Pocket 6; another hash = a warning
-# (another device, e.g. an SM8750 or SM8850 one, has its own copies: they are used)
+# so im assuming if it is not an 8 gen 2 rp6, then this check isn't done? maybe it should be done on every soc we know about to match for compatbility
 DSP_FILES="cb2a0a8ed448bd6e0fea0a81bd0c3892b93373f3eff5c43ca577c7a0628d7251 fastrpc_shell_unsigned_3
 6050f67f1416a69a81d3b7f34fa4ccdca139d8c752a24698a7fd679bf418b90f libc++.so.1
 934f8039214f15b1a692a2278909a9468f1b5561affafbf60efb96e158583563 libc++abi.so.1"
-# fsr4npu-check output hash per daemon (fixed input). SM8550: measured on the tested device (HTP v73 graphs); SM8650 (the same
-# v73 graphs on the HTP v75 runtime) gives the same 17 hashes (measured on a Lenovo TB321FU, PR #6).
+
+# we should only run this if fsr4 checks are desired.
 WANT="fsr4npud_nf4up_k1h 4a698e9a5ff430c6
 fsr4npud_nf4up_k1h_450 4245eee8f41031e3
 fsr4npud_nf4up_k1h_360 9b759df72ebb413d
@@ -52,8 +47,8 @@ fsr4npud_nf4up_k1h_324 15ca7785a6ee6948
 fsr4npud_nf4_k1h_270 5a76587576c92b85
 fsr4npud_nf4up_k1h_270 5476224eea85c06c
 fsr4npud_nf4_k1h_720_1440p f8486e96a78c5741"
-# SM8750: the HTP v79 graphs, from the x86 HTP simulator of the QNN SDK (it reproduces the 17 SM8550 hashes above);
-# on the device a daemon also passes when it runs on the NPU without a bit-exact hash (see step 6)
+
+# SM8750: same thing
 WANT_SM8750="fsr4npud_nf4up_k1h 4a698e9a5ff430c6
 fsr4npud_nf4up_k1h_450 4245eee8f41031e3
 fsr4npud_nf4up_k1h_360 9b759df72ebb413d
@@ -72,9 +67,8 @@ fsr4npud_nf4up_k1h_324 15ca7785a6ee6948
 fsr4npud_nf4_k1h_270 5a76587576c92b85
 fsr4npud_nf4up_k1h_270 5476224eea85c06c
 fsr4npud_nf4_k1h_720_1440p f8486e96a78c5741"
-# ANF (package 18), HTP v73 graphs, checked on the Snapdragon 8 Gen 2 and 8 Gen 3 (the v73 graphs on the HTP v75 runtime): the output hash of phase 0 of each graph family on the
-# fixed ramp input (fsr4npu-check, no --phases). These are the x86 HTP simulator's hashes; the 8 Gen 2 device gave the same hash in
-# every phase of every family it ran (ANF/IMPL1.md, "Device vs simulator").
+
+# same thing if and only if the user request anf, if any of these fail just warn if possible instead of hard lockout
 ANF_GRAPHS="anf360s32 anf480s32 anf540s32 anf648s32 anf720s32"
 WANT_ANF="fsr4npud_anf360s32 45c31095dabc20bf
 fsr4npud_anf480s32 576f25a7bd307737
@@ -103,8 +97,11 @@ find_cdsp_fw() {
     [ "$(cat "$rp/name" 2>/dev/null)" = cdsp ] || continue
     fw=$(cat "$rp/firmware" 2>/dev/null || true)
     case "$fw" in ""|*.xz) ;; *) [ -r "/usr/lib/firmware/$fw" ] && { printf '%s\n' "/usr/lib/firmware/$fw"; return 0; } ;; esac
+    #todo to help with debgging, pprint the firmware version of the cdsp found.
   done
 }
+
+#TODO: change this stupid quirk
 rollback_sysext() {
   [ "$HAVE_BACKUP" = 1 ] || return 0
   say "== rolling back to previous Vela NPU package"
@@ -128,12 +125,15 @@ rollback_sysext() {
     say "WARNING: rollback could not restart $UNIT; backup kept in $BACKUP_DIR; reboot once to refresh sysext"
   fi
 }
+
 fail() {
   [ "$HAVE_BACKUP" = 1 ] && { dump_diag; rollback_sysext; }
-  say ""; say "Vela NPU: FAILED - $*"; say "Vela keeps running FSR 4 on the GPU."; exit 1
+  say ""; say "Vela NPU: FAILED - $*"; say "Please check logs, check into discord, or raise an issue on github for further assistance and troubleshooing."; exit 1
 }
 
 LOCAL_IMAGE=""; FORCE=0
+
+#remove this because even if i wanted to point a user specified qairt, i wouldn't want to do it here in the install script.
 while [ $# -gt 0 ]; do case "$1" in
   --qairt) say "(--qairt is not needed any more: the image carries the QNN runtime)"; shift 2;; --image|--local) LOCAL_IMAGE=${2:-}; shift 2;; --force) FORCE=1; shift;;
   -h|--help) sed -n 2,14p "$0" 2>/dev/null; exit 0;; *) fail "unknown option $1";; esac; done
@@ -142,30 +142,52 @@ say "== Vela NPU package $VER installer"
 DRY=${VELA_NPU_DRY:-0}   # 1 = test of steps 1-3 only (no root, nothing installed; VELA_NPU_PART = a dsp image file)
 [ $DRY = 1 ] && { ID=armada; VERSION_ID=44; } || . /etc/os-release
 [ $DRY = 1 ] || [ "$(id -u)" = 0 ] || fail "run it with sudo (it asks for your password once)"
-case "${ID:-}" in armada*) ;; *) case "${ID_LIKE:-}" in *armada*) ;; *) fail "this is for armadaOS (found ID=${ID:-?})" ;; esac ;; esac
 [ $DRY = 1 ] || [ "$(uname -m)" = aarch64 ] || fail "this is for ARM64 devices"
 # the chip, from the kernel's device tree (VELA_NPU_COMPATIBLE: a stand-in file for the dry run)
 DT=/proc/device-tree/compatible; [ $DRY = 1 ] && DT=${VELA_NPU_COMPATIBLE:-}
 CHIP=""
 if [ -n "$DT" ]; then
   compat=$(tr '\0' '\n' < "$DT" 2>/dev/null)
-  sid=$(cat /sys/devices/soc0/soc_id 2>/dev/null || true)
-  if echo "$compat" | grep -qx "qcom,sm8550" || echo "$compat" | grep -qx "qcom,qcs8550" || [ "$sid" = 519 ] || [ "$sid" = 536 ] || [ "$sid" = 603 ]; then CHIP=SM8550
-  elif echo "$compat" | grep -qx "qcom,sm8650" || echo "$compat" | grep -qx "qcom,sm8650p" || echo "$compat" | grep -qx "qcom,sm8650q" || echo "$compat" | grep -qx "qcom,sm8650-q" || echo "$compat" | grep -qx "qcom,qcs8650" || [ "$sid" = 557 ] || [ "$sid" = 577 ] || [ "$sid" = 657 ] || [ "$sid" = 658 ] || [ "$sid" = 682 ]; then CHIP=SM8650
-  elif echo "$compat" | grep -qx "qcom,sm8750" || echo "$compat" | grep -qx "qcom,sun" || echo "$compat" | grep -qx "qcom,sunp" || [ "$sid" = 618 ] || [ "$sid" = 639 ] || [ "$sid" = 706 ]; then CHIP=SM8750
-  elif echo "$compat" | grep -qx "qcom,kaanapali" || echo "$compat" | grep -qx "qcom,sm8850" || echo "$compat" | grep -qx "qcom,canoe" || echo "$compat" | grep -qx "qcom,canoep" || [ "$sid" = 660 ] || [ "$sid" = 661 ]; then CHIP=SM8850
-  elif echo "$compat" | grep -qx "qcom,eliza" || echo "$compat" | grep -qx "retroidpocket,duo" || [ "$sid" = 732 ]; then CHIP=Q7790
-  else fail "the NPU graphs are built for Snapdragon 8 Gen 2 (SM8550), 8 Gen 3 (SM8650), 8 Elite (SM8750), 8 Elite Gen 5 (SM8850) and Dragonwing Q-7790 / Retroid Pocket Duo (Q7790) only; on this chip Vela runs FSR 4 on the GPU"; fi
+  sid=$(< /sys/devices/soc0/soc_id) 2>/dev/null || sid=""
+  
+  c=$'\n'"${compat}"$'\n'
+  
+  case "$sid:$c" in
+      519:*|536:*|603:*|\
+      *$'\n'qcom,sm8550$'\n'*|*$'\n'qcom,qcs8550$'\n'*)
+          CHIP=SM8550 ;;
+  
+      557:*|577:*|657:*|658:*|682:*|\
+      *$'\n'qcom,sm8650$'\n'*|*$'\n'qcom,sm8650p$'\n'*|*$'\n'qcom,sm8650q$'\n'*|*$'\n'qcom,sm8650-q$'\n'*|*$'\n'qcom,qcs8650$'\n'*)
+          CHIP=SM8650 ;;
+  
+      618:*|639:*|706:*|\
+      *$'\n'qcom,sm8750$'\n'*|*$'\n'qcom,sun$'\n'*|*$'\n'qcom,sunp$'\n'*)
+          CHIP=SM8750 ;;
+  
+      660:*|661:*|\
+      *$'\n'qcom,kaanapali$'\n'*|*$'\n'qcom,sm8850$'\n'*|*$'\n'qcom,canoe$'\n'*|*$'\n'qcom,canoep$'\n'*)
+          CHIP=SM8850 ;;
+  
+      732:*|\
+      *$'\n'qcom,eliza$'\n'*|*$'\n'retroidpocket,duo$'\n'*)
+          CHIP=Q7790 ;;
+  
+      *)
+          fail "Unsupported SoC" ;;
+  esac
 fi
 case $CHIP in
-  SM8550) say "  chip: SM8550 (Snapdragon 8 Gen 2), HTP v73 graphs";;
-  SM8650) say "  chip: SM8650 (Snapdragon 8 Gen 3), native HTP v75 on-device compilation (strict repeatability check)";;
-  SM8750) say "  chip: Snapdragon 8 Elite (SM8750): experimental. HTP v79 E-BS graphs (/usr/lib64/vela-npu/v79)"; WANT=$WANT_SM8750;;
-  SM8850) say "  chip: Snapdragon 8 Elite Gen 5 (SM8850): experimental. HTP v81 runtime (v81/ graphs if bundled, else HTP v73 graphs; same output hashes as SM8550)";;
-  Q7790) say "  chip: Dragonwing Q-7790 / Retroid Pocket Duo (Q7790): experimental. HTP v73 graphs";;
+  SM8550) say "Snapdragon 8 Gen 2 using v73 graphs";;
+  SM8650) say "Snapdragon 8 Gen 3 using v75 graphs";;
+  SM8750) say "Snapdragon 8 Elite using v79 graphs"; WANT=$WANT_SM8750;;
+  SM8850) say "Snapdragon 8/8 Elite Gen 5 using v81 graphs";;
+  Q7790) say  "Snapdragon 7 Gen 4 using v73 graphs";;
 esac
+
 USER_NAME=${SUDO_USER:-armada}; USER_HOME=$(getent passwd "$USER_NAME" | cut -d: -f6); USER_UID=$(id -u "$USER_NAME" 2>/dev/null || echo 1000)
-[ "$USER_UID" = 1000 ] || say "WARNING: the NPU daemon accepts only uid 1000 (the default armadaOS user); $USER_NAME has uid $USER_UID"
+[ "$USER_UID" = 1000 ] || say "WARNING: the NPU daemon accepts only uid 1000 (the default user); $USER_NAME has uid $USER_UID"
+
 for t in sha256sum systemd-sysext systemctl udevadm debugfs runuser pgrep; do command -v $t >/dev/null 2>&1 || fail "missing tool: $t"; done
 STAGE=${VELA_NPU_STAGE_DIR:-${TMPDIR:-/tmp}}
 mkdir -p "$STAGE" 2>/dev/null || STAGE=/tmp
@@ -182,6 +204,8 @@ say "  sha256 ok"
 mkdir -p "$W/stage/usr/lib/rfsa/adsp" "$W/stage/usr/lib/extension-release.d"
 
 say "== 2. DSP shell and C++ runtime from this device's dsp partition (read-only)"
+
+#remove this stupid quirk
 SLOT=$(tr ' ' '\n' < /proc/cmdline | sed -n 's/^androidboot.slot_suffix=//p' | head -1); SLOT=${SLOT:-_a}
 PART=${VELA_NPU_PART:-/dev/disk/by-partlabel/dsp$SLOT}; [ -e "$PART" ] || fail "no dsp partition $PART"
 echo "$DSP_FILES" | while read -r sha name; do
@@ -216,6 +240,10 @@ R
 [ $DRY = 1 ] && { trap - EXIT; say "DRY RUN: staged in $W/stage, nothing installed"; exit 0; }
 
 say "== 3. stop the Vela NPU daemons, install the two extensions"
+
+#remove this stupid quirk
+
+#?
 # While the old unit files still exist: stop every old daemon by name and by pattern, then remove their enable links.
 systemctl stop $OLD_UNITS "vela-npu@*.service" "vela-npu-slot@*.service" "vela-npu-slot@*.socket" vela-npu-boot.service $UNIT vela-npu-listener.service 2>/dev/null || true
 systemctl disable $OLD_UNITS "vela-npu-slot@*.socket" $UNIT 2>/dev/null || true
@@ -237,7 +265,8 @@ if [ -f "$EXT/armada-vela-npu.raw" ]; then
     HAVE_BACKUP=1
   fi
 fi
-# The first installer put the QNN host libraries here too; the image carries them now: move the old copies out of the extension
+
+# This unmerges the file_system o install the libaries and then merges
 systemd-sysext unmerge >/dev/null 2>&1 || true
 [ -d "$QDIR/usr/lib64" ] && { mv "$QDIR/usr/lib64" "$W/old-r1-lib64" || fail "cannot move the old $QDIR/usr/lib64 aside"; }
 cp "$W/img" "$EXT/armada-vela-npu.raw.new" && mv -f "$EXT/armada-vela-npu.raw.new" "$EXT/armada-vela-npu.raw" || fail "cannot write $EXT"
@@ -298,6 +327,7 @@ rc=0
 rm -f "$TMP"
 exit $rc
 UPD
+
 chown root:root /var/lib/vela-npu/vela-npu-update.sh.tmp && chmod 0755 /var/lib/vela-npu/vela-npu-update.sh.tmp
 mv -f /var/lib/vela-npu/vela-npu-update.sh.tmp /var/lib/vela-npu/vela-npu-update.sh
 if [ -d /etc/sudoers.d ] && command -v visudo >/dev/null 2>&1; then
@@ -318,8 +348,11 @@ systemctl enable vela-npu-boot.service >/dev/null 2>&1 || {
 } || fail "systemctl enable failed"
 systemctl enable $UNIT >/dev/null 2>&1 || true
 systemctl restart vela-npu-setup.service || fail "vela-npu-setup.service failed (journalctl -u vela-npu-setup)"
-# The daemon checks its graphs when it starts; when both graph sets give wrong results it ends with exit code 4 ("FAIL graph set: NONE")
-# and does not come back: a unit whose NPU computes wrongly. That is not an install error: Vela runs FSR 4 on the GPU there.
+
+# TODO: The daemon checks its graphs when it starts; when both graph sets give wrong results it ends with exit code 4 ("FAIL graph set: NONE")
+# TODO: and does not come back: a unit whose NPU computes wrongly. That is not an install error: Vela runs FSR 4 on the GPU there.
+
+#Caution is to be taken on graphs that fail the check. If the hash is mismatch, maybe it will just result in broken image, buggy runtime. If it fails entirely, then yeah it just won't work.
 npu_exit4() { systemctl show -p ExecMainStatus $UNIT 2>/dev/null | grep -qx "ExecMainStatus=4" || journalctl -b -u $UNIT --no-pager 2>/dev/null | grep -q "FAIL graph set: NONE"; }
 npu_off() {
   say ""
