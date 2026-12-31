@@ -1,3 +1,4 @@
+
 /* Prototype 1: Universal Any-Game Spatial Neural Upscaler Vulkan Swapchain Layer
  * Intercepts any Vulkan / DXVK / VKD3D game's swapchain (no engine hooks!),
  * lets the game render at half-res (960x540 for 1080p or 640x360 for 720p),
@@ -5,6 +6,7 @@
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
+#include "vkroots.h"
 #include <vulkan/vulkan.h>
 #include <vulkan/vk_layer.h>
 #include "fsr4npu.h"
@@ -53,6 +55,103 @@
 #include "scrgb_reconstruct_spv.h"
 #include "compare_wipe_spv.h"
 #include "stream_deblock_spv.h"
+#include <string_view>
+#include <array>
+#include <map>
+//WIP deprioritized
+
+//Ok there is certainly a better way to write and implement this but im going to ignore it for now.
+static uint16_t floatToHalf(float f) {
+  uint32_t x = 0;
+  memcpy(&x, &f, sizeof(x));
+  uint32_t sign = (x >> 16) & 0x8000u;
+  int32_t exp = (int32_t)((x >> 23) & 0xFFu) - 127;
+  uint32_t mant = x & 0x7FFFFFu;
+  if (exp == 128) return (uint16_t)(sign | 0x7C00u | (mant ? 1u : 0u));
+  if (exp > 15) return (uint16_t)(sign | 0x7BFFu);
+  if (exp < -14) {
+    if (exp < -24) return (uint16_t)sign;
+    uint32_t full = mant | 0x800000u;
+    int shift = -14 - exp + 13;
+    uint32_t halfM = (full + (1u << (shift - 1))) >> shift;
+    return (uint16_t)(sign | halfM);
+  }
+  uint32_t hExp = (uint32_t)(exp + 15) << 10;
+  uint32_t hMant = (mant + 0x1000u) >> 13;
+  if (hMant == 0x400u) { hExp += 0x400u; hMant = 0; }
+  return (uint16_t)(sign | hExp | hMant);
+}
+
+
+template <typename T, typename... Args>
+constexpr bool is_one_of(const T& val, const Args&... args) {
+    return ((val == args) || ...);
+}
+
+int parse_setting(std::string_view input) {
+
+    if (is_one_of(input, "0", "auto", "off", "false", "native", "game", "none", "no")) {
+        return 0;
+    }
+    
+    else if (is_one_of(input, "1", "true", "on", "low", "subtle", "light", "qsr", "1.5x", "1.5")) {
+        return 1;
+    }
+    
+    else if (is_one_of(input, "2", "mid", "medium", "med", "std", "standard", "cunny", "2x")) {
+        return 2;
+    }
+    
+    else if (is_one_of(input, "3", "high", "strong", "max", "crisp", "sesr", "3x")) {
+        return 3;
+    }
+
+    throw std::runtime_error("Invalid input setting");
+}
+
+/* All Statically declared variables will go up here */
+static std::string livePath;
+static std::string statusPath;
+static std::string sockName;
+
+static double now_ms() { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1e3 + t.tv_nsec / 1e6; }
+static std::mutex gLogMu;
+static FILE* gLogFp = nullptr;
+static bool gLogInit = false;
+
+static std::mutex gMu;
+static std::unordered_map<void*, InstData*> gInst;
+static std::unordered_map<void*, DevData*> gDev;
+static std::unordered_map<VkSwapchainKHR, std::shared_ptr<SwapState>> gSwap;
+static std::unordered_map<VkSwapchainKHR, std::shared_ptr<PassSwap>> gPassSwap;
+
+
+
+enum class Resolutions {
+		_1280x720,
+		_1440x900,
+		_1920x1080,
+		_960x540,
+		_960x600,
+		_1280x800,
+		_2560x1440,
+		_1600x900,
+		_600x360,
+		_1920x1200,
+};
+
+static const std::map<std::array<int, 2>, Resolutions> resolutions_table = {
+		{{1280, 720}, Resolutions::_1280x720},
+		{{1440, 900}, Resolutions::_1440x900},
+		{{1920, 1080}, Resolutions::_1920x1080},
+		{{960, 540}, Resolutions::_960x540},
+		{{960, 600}, Resolutions::_960x600},
+		{{1280, 800}, Resolutions::_1280x800},
+		{{2560, 1440}, Resolutions::_2560x1440},
+		{{1600, 900}, Resolutions::_1600x900},
+		{{600, 360}, Resolutions::_600x360},
+		{{1920, 1200}, Resolutions::_1920x1200},
+};
 
 static uint32_t computeNpusrPipeCacheBuildHash() {
   uint32_t h = vela_pcache::fnv1a_str("vela-npusr-v0.30.2");
@@ -117,14 +216,10 @@ static void pinWorkerOffPrimeCore() {
   }
 }
 
-static double now_ms() { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1e3 + t.tv_nsec / 1e6; }
-static std::mutex gLogMu;
-static FILE* gLogFp = nullptr;
-static bool gLogInit = false;
 
 static bool isExcludedLauncherProcess() {
   static int sCached = -1;
-  if (sCached >= 0) return sCached != 0;
+  if (sCached >= 0) return sCached != 0
   if (const char* allow = getenv("VELA_NPUSR_ALLOW_LAUNCHERS"); allow && atoi(allow) != 0) {
     sCached = 0;
     return false;
@@ -164,6 +259,7 @@ static BlitRect computeAspectDstRect(uint32_t inW, uint32_t inH, uint32_t outW, 
   bool full = (x0 == 0 && y0 == 0 && dw == (int32_t)outW && dh == (int32_t)outH);
   return {x0, y0, x0 + dw, y0 + dh, full};
 }
+
 static std::string detectSteamAppId() {
   const char* keys[3] = {"STEAM_COMPAT_APP_ID", "SteamAppId", "SteamGameId"};
   for (int i = 0; i < 3; i++) {
@@ -237,16 +333,9 @@ struct LiveCfg {
   int flowMode = -1; // -1 = unspecified, 0 = auto, 1 = hq (480p), 2 = fast (240p), 3 = off
   int sharp = -1; // -1 = unspecified, 0 = off, 1 = low, 2 = medium, 3 = high
   int compare = -1; // -1 = unspecified, 0..100 = split wipe %
-  int deblock = -1; // -1 = unspecified, 0 = off, 1..3 = stream deblock/deband strength, 4 = auto adaptive 8x8
+  int deblock = -1; // -1 = unspecified, 0 = off, 1..3 = stream deblock/deband strength
 };
 
-static int parseFlowMode(const std::string& v) {
-  if (v == "auto" || v == "0") return 0;
-  if (v == "hq" || v == "480" || v == "480p" || v == "1") return 1;
-  if (v == "fast" || v == "240" || v == "240p" || v == "2") return 2;
-  if (v == "off" || v == "none" || v == "static" || v == "3") return 3;
-  return -1;
-}
 
 static const char* flowModeName(int m) {
   if (m == 1) return "hq";
@@ -255,222 +344,14 @@ static const char* flowModeName(int m) {
   return "auto";
 }
 
-static int parseDeblockLevel(const std::string& raw) {
-  std::string v = raw;
-  for (char& c : v) {
-    if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
-  }
-  if (v == "0" || v == "off" || v == "none" || v == "false") return 0;
-  if (v == "1" || v == "light" || v == "low" || v == "subtle") return 1;
-  if (v == "2" || v == "on" || v == "true" || v == "std" || v == "standard" || v == "med" || v == "medium") return 2;
-  if (v == "3" || v == "strong" || v == "high" || v == "max") return 3;
-  if (v == "4" || v == "auto" || v == "adaptive") return 4;
-  return -1;
-}
 
-static int parseSharpLevel(const std::string& raw) {
-  std::string v = raw;
-  for (char& c : v) {
-    if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
-  }
-  if (v == "0" || v == "off" || v == "none" || v == "false") return 0;
-  if (v == "1" || v == "low" || v == "subtle") return 1;
-  if (v == "2" || v == "med" || v == "medium" || v == "default" || v == "normal") return 2;
-  if (v == "3" || v == "high" || v == "crisp" || v == "max") return 3;
-  return -1;
-}
-
-static int parseLegacyRcasLevel(const std::string& raw) {
-  std::string v = raw;
-  for (char& c : v) {
-    if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
-  }
-  if (v == "0" || v == "off" || v == "none" || v == "false") return 0;
-  if (v == "1" || v == "on" || v == "true" || v == "2" || v == "med" || v == "medium") return 2;
-  if (v == "3" || v == "high") return 3;
-  if (v == "low") return 1;
-  return -1;
-}
-
-static std::string normalizeSrModel(const std::string& m) {
-  if (m == "off" || m == "0" || m == "false") return "off";
-  if (m == "enhance" || m == "aa" || m == "native_aa" || m == "sharpen") return "enhance";
-  if (m == "cunny_hq" || m == "cunny_quality") return "cunny_hq";
-  if (m == "cunny" || m == "1" || m == "on") return "cunny";
-  if (m == "sesr" || m == "ultra") return "sesr";
-  if (m == "qsr" || m == "performance" || m == "quality") return "qsr";
-  return "";
-}
-
-static uint32_t parseInResHeight(const std::string& raw, bool* specified = nullptr) {
-  if (specified) *specified = false;
-  if (raw.empty()) return 0;
-  std::string v = raw;
-  for (char& c : v) {
-    if (c >= 'A' && c <= 'Z') c = (char)(c - 'A' + 'a');
-  }
-  if (v == "auto" || v == "0" || v == "off" || v == "game" || v == "native" || v == "none") {
-    if (specified) *specified = true;
-    return 0;
-  }
-  unsigned pw = 0, ph = 0;
-  if (sscanf(v.c_str(), "%ux%u", &pw, &ph) == 2 && ph >= 360u && ph <= 1200u) {
-    if (specified) *specified = true;
-    return (uint32_t)ph;
-  }
-  if (!v.empty() && v.back() == 'p') v.pop_back();
-  if (v == "360" || v == "480" || v == "540" || v == "600" || v == "720" || v == "800" || v == "810" || v == "900" || v == "960") {
-    if (specified) *specified = true;
-    return (uint32_t)atoi(v.c_str());
-  }
-  return 0;
-}
-
-static bool sameExtentOverrideAllowed(uint32_t inW, uint32_t inH, uint32_t ovH) {
-  if (ovH == 0 || ovH >= inH) return false;
-  if (inW < 640u || inW > 3840u || inH < 540u || inH > 2160u) return false;
-  return (inH <= 800u) ? (ovH <= 480u) : (ovH * 5u <= inH * 4u);
-}
-
-static bool is900To1080Dims(uint32_t inW, uint32_t inH, uint32_t outW, uint32_t outH, uint32_t ovH) {
-  return (ovH == 0u && outW == 1920u && outH == 1080u &&
-          inW >= 1520u && inW < 1920u && inH >= 855u && inH < 1080u);
-}
-
-static bool resolveRenderRes(const std::string& resSpec, uint32_t dispW, uint32_t dispH,
-                             const std::string& rawSr, uint32_t& wantW, uint32_t& wantH) {
-  if (dispW < 640 || dispH < 360 || dispW == 0xFFFFFFFFu || dispH == 0xFFFFFFFFu) return false;
-  std::string r = resSpec;
+//STUB:
+ std::string r = resSpec;
   if (r.empty()) {
     const char* re = getenv("VELA_NPUSR_RES");
     if (re && re[0]) r = re;
   }
-  if (r == "game" || r == "native" || r == "none") return false;
-  uint32_t w = 0, h = 0;
-  if (r == "480p")      { w = 854;  h = 480; }
-  else if (r == "540p") { w = 960;  h = 540; }
-  else if (r == "600p") { w = 960;  h = 600; }
-  else if (r == "648p") { w = 1152; h = 648; }
-  else if (r == "720p") { w = 1280; h = 720; }
-  else if (r == "800p") { w = 1280; h = 800; }
-  else if (r == "960p") { w = 1708; h = 960; }
-  else if (!r.empty() && r != "auto") {
-    unsigned pw = 0, ph = 0;
-    if (sscanf(r.c_str(), "%ux%u", &pw, &ph) == 2 || sscanf(r.c_str(), "%uX%u", &pw, &ph) == 2) {
-      w = pw; h = ph;
-    }
-  }
-  if (w == 0 || h == 0) {
-    bool want15x = (rawSr == "quality") || (getenv("VELA_NPUSR_15X") && atoi(getenv("VELA_NPUSR_15X")) != 0);
-    bool isUltrawide = (dispW * 10u > dispH * 19u); // > 1.9:1 (e.g. 2560x1080, 2400x1080, 3440x1440)
-    bool is4x3 = (dispW * 10u <= dispH * 14u); // <= 1.4:1 (4:3, 5:4, 1:1 e.g. 1024x768, 1280x960, 1440x1080, 1600x1200)
-    if ((isUltrawide && dispW >= 1920 && dispH >= 800) || (is4x3 && dispW >= 960 && dispH >= 720)) {
-      w = (want15x ? (dispW * 2u / 3u) : (dispW / 2u)) & ~7u;
-      h = (want15x ? (dispH * 2u / 3u) : (dispH / 2u)) & ~7u;
-    } else if (dispW >= 2560 && dispH >= 1600) {
-      w = 1280;
-      h = 800;
-    } else if (dispW >= 2560 && dispH >= 1440) {
-      w = want15x ? 1708 : 1280;
-      h = want15x ? 960  : 720;
-    } else if (dispW >= 1920 && dispH >= 1200) {
-      w = want15x ? 1280 : 960;
-      h = want15x ? 800  : 600;
-    } else if (dispW >= 1920 && dispH >= 1080) {
-      w = want15x ? 1280 : 960;
-      h = want15x ? 720  : 540;
-    } else if (dispW >= 1280 && dispH >= 800 && !want15x) {
-      w = 640;
-      h = 400;
-    } else if (dispW >= 1280 && dispH >= 720 && !want15x) {
-      w = 640;
-      h = 360;
-    } else {
-      return false;
-    }
-  }
-  if (w < 320 || h < 180 || w >= dispW || h >= dispH) return false;
-  wantW = w;
-  wantH = h;
-  return true;
-}
-
-static LiveCfg readLiveCfg(const std::string& path) {
-  LiveCfg cfg{};
-  FILE* f = fopen(path.c_str(), "r");
-  if (!f) return cfg;
-  int sharpVal = -1;
-  int rcasVal = -1;
-  char buf[256];
-  while (fgets(buf, sizeof(buf), f)) {
-    char* p = buf;
-    while (*p) {
-      while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
-      if (!*p) break;
-      if (*p == '#') break;
-      char* tok = p;
-      while (*p && *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n') p++;
-      size_t len = (size_t)(p - tok);
-      if (len > 3 && strncmp(tok, "sr=", 3) == 0) {
-        cfg.sr.assign(tok + 3, len - 3);
-        if (cfg.sr == "0") cfg.sr = "off";
-      } else if (len > 4 && strncmp(tok, "res=", 4) == 0) {
-        cfg.res.assign(tok + 4, len - 4);
-      } else if (len > 7 && strncmp(tok, "in_res=", 7) == 0) {
-        cfg.inRes.assign(tok + 7, len - 7);
-      } else if (len > 11 && strncmp(tok, "override_h=", 11) == 0) {
-        cfg.inRes.assign(tok + 11, len - 11);
-      } else if (len > 4 && strncmp(tok, "out=", 4) == 0) {
-        cfg.outRes.assign(tok + 4, len - 4);
-      } else if (len > 6 && strncmp(tok, "preaa=", 6) == 0) {
-        std::string v(tok + 6, len - 6);
-        if (v == "0" || v == "off" || v == "false") cfg.preAA = 0;
-        else if (v == "1" || v == "on" || v == "true") cfg.preAA = 1;
-      } else if (len > 7 && strncmp(tok, "edgeaa=", 7) == 0) {
-        std::string v(tok + 7, len - 7);
-        if (v == "0" || v == "off" || v == "false") cfg.edgeAA = 0;
-        else if (v == "1" || v == "pre" || v == "preaa") cfg.edgeAA = 1;
-        else if (v == "2" || v == "on" || v == "true" || v == "both" || v == "prepost") cfg.edgeAA = 2;
-      } else if (len > 9 && strncmp(tok, "temporal=", 9) == 0) {
-        std::string v(tok + 9, len - 9);
-        if (v == "0" || v == "off" || v == "false") cfg.temporal = 0;
-        else if (v == "1" || v == "on" || v == "true") cfg.temporal = 1;
-      } else if (len > 15 && strncmp(tok, "temporal_alpha=", 15) == 0) {
-        std::string v(tok + 15, len - 15);
-        char* endp = nullptr;
-        float a = strtof(v.c_str(), &endp);
-        if (endp != v.c_str()) {
-          if (a < 0.05f) a = 0.05f;
-          if (a > 1.0f) a = 1.0f;
-          cfg.temporalAlpha = a;
-        }
-      } else if (len > 10 && strncmp(tok, "flow_mode=", 10) == 0) {
-        std::string v(tok + 10, len - 10);
-        int fm = parseFlowMode(v);
-        if (fm >= 0) cfg.flowMode = fm;
-      } else if (len > 6 && strncmp(tok, "sharp=", 6) == 0) {
-        std::string v(tok + 6, len - 6);
-        int sh = parseSharpLevel(v);
-        if (sh >= 0) sharpVal = sh;
-      } else if (len > 5 && strncmp(tok, "rcas=", 5) == 0) {
-        std::string v(tok + 5, len - 5);
-        int rc = parseLegacyRcasLevel(v);
-        if (rc >= 0) rcasVal = rc;
-      } else if (len > 8 && strncmp(tok, "compare=", 8) == 0) {
-        int cp = atoi(std::string(tok + 8, len - 8).c_str());
-        cfg.compare = std::clamp(cp, 0, 100);
-      } else if (len > 8 && strncmp(tok, "deblock=", 8) == 0) {
-        std::string v(tok + 8, len - 8);
-        int db = parseDeblockLevel(v);
-        if (db >= 0) cfg.deblock = db;
-      }
-    }
-  }
-  fclose(f);
-  if (sharpVal >= 0) cfg.sharp = sharpVal;
-  else if (rcasVal >= 0) cfg.sharp = rcasVal;
-  return cfg;
-}
+\
 
 struct DevData;
 
@@ -496,13 +377,14 @@ struct SwapState {
   bool isGamescopeUpscaled = false;
   VkFormat fmt = VK_FORMAT_B8G8R8A8_UNORM;
   VkColorSpaceKHR colorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
-  bool isHdr10Pq = false;
-  bool isScRgb = false;
+
   int compareSplit = 0;
   int streamDeblock = 0;
   uint32_t outW = 0, outH = 0, inW = 0, inH = 0;
   uint32_t netInW = 0, netInH = 0, netOutW = 0, netOutH = 0;
   uint32_t overrideInH = 0;
+  //Shit we are going to toss
+  
   bool sameExtentOverride = false;
   bool pendingGraphReload = false;
   bool wantRecreateToPass = false;
@@ -530,30 +412,12 @@ struct SwapState {
   double lastAcqErrLogMs = -1e9;
   bool loggedFrame0 = false;
   bool dbgLog = false;
-  std::vector<VkImage> realImgs;
-  std::vector<VkImageView> realViews;
-  std::vector<VkImage> virtImgs;
-  std::vector<VkDeviceMemory> virtMems;
-  std::vector<VkImageView> virtViews;
-  std::mutex acqMu;
-  uint32_t virtCursor = 0;
-  std::vector<uint32_t> virtToReal;
-  std::vector<bool> virtBusy;
-  std::vector<int> virtPackSlot;
-  std::vector<int> virtUnpackSlot;
-  std::vector<uint64_t> virtPackGen;
-  std::vector<uint64_t> virtUnpackGen;
-  std::atomic<uint64_t> packSubmitGen[2]{};
-  std::atomic<uint64_t> packDoneGen[2]{};
-  std::atomic<uint64_t> unpackSubmitGen[2]{};
-  std::atomic<uint64_t> unpackDoneGen[2]{};
-  VkImage outTmpImg[2] = {};
-  VkDeviceMemory outTmpMem[2] = {};
-  VkImageView outTmpView[2] = {};
-  VkImage dummyLumaImg = VK_NULL_HANDLE;
-  VkDeviceMemory dummyLumaMem = VK_NULL_HANDLE;
-  VkImageView dummyLumaView = VK_NULL_HANDLE;
-  bool dummyLumaInited = false;
+
+  bool isHdr10Pq = false;
+  bool isScRgb = false;
+  
+  //End of shit we are going to toss
+  
   /* 512x2 1D HDR10 PQ LUT (R16_UNORM preferred / R16_SFLOAT fallback, 2 KB; 0 B on SDR!) */
   VkImage pqLutImg = VK_NULL_HANDLE;
   VkDeviceMemory pqLutMem = VK_NULL_HANDLE;
@@ -563,6 +427,23 @@ struct SwapState {
   bool pqLutUploaded = false;
   int pqLutStageSlot = -1;
   VkSampler samp = VK_NULL_HANDLE;
+
+  std::vector<VkImage> realImgs;
+  std::vector<VkImageView> realViews;
+  std::vector<VkImage> virtImgs;
+  std::vector<VkDeviceMemory> virtMems;
+  std::vector<VkImageView> virtViews;
+  std::mutex acqMu;
+  uint32_t virtCursor = 0;
+  std::vector<uint32_t> virtToReal;
+  std::vector<bool> virtBusy;
+  VkImage outTmpImg[2] = {};
+  VkDeviceMemory outTmpMem[2] = {};
+  VkImageView outTmpView[2] = {};
+  VkImage dummyLumaImg = VK_NULL_HANDLE;
+  VkDeviceMemory dummyLumaMem = VK_NULL_HANDLE;
+  VkImageView dummyLumaView = VK_NULL_HANDLE;
+  bool dummyLumaInited = false;
 
   fsr4npu* npu = nullptr;
   bool firstNpuDone = false;
@@ -577,8 +458,7 @@ struct SwapState {
   VkDescriptorSetLayout dslPack = VK_NULL_HANDLE, dslPackFast = VK_NULL_HANDLE, dslUnpack = VK_NULL_HANDLE;
   VkPipelineLayout plPack = VK_NULL_HANDLE, plPackFast = VK_NULL_HANDLE, plUnpack = VK_NULL_HANDLE;
   VkPipeline pPack = VK_NULL_HANDLE, pPackFast[4] = {}, pUnpack[2] = {};
-  std::vector<VkDescriptorSet> dsPack[2];
-  std::vector<VkDescriptorSet> dsPackFast[2];
+
   VkDescriptorSet dsUnpack[2][2] = {};
   std::vector<VkDescriptorSet> dsUnpackDir[2];
 
@@ -589,35 +469,49 @@ struct SwapState {
   VkDescriptorSetLayout dslScRgb = VK_NULL_HANDLE, dslCompare = VK_NULL_HANDLE;
   VkPipelineLayout plScRgb = VK_NULL_HANDLE, plCompare = VK_NULL_HANDLE;
   VkPipeline pScRgb = VK_NULL_HANDLE, pCompare = VK_NULL_HANDLE, pStreamDeblock = VK_NULL_HANDLE;
-  VkDescriptorSet dsUnpackScRgb[2][2] = {};
-  VkDescriptorSet dsUnpackTempScRgbWork[2] = {};
-  VkDescriptorSet dsScRgbWork[2] = {};
-  VkDescriptorSet dsCompareWork[2] = {};
+
   bool streamResInited = false;
   VkImage streamCleanImg[2] = {};
   VkDeviceMemory streamCleanMem[2] = {};
   VkImageView streamCleanView[2] = {};
   bool streamCleanInited[2] = {false, false};
   VkDescriptorPool streamDpool = VK_NULL_HANDLE;
+
+  //Things that get moved out because we don't necessarily use.
   VkDescriptorSet dsStreamDeblock[2] = {};
   VkDescriptorSet dsPackFastStream[2] = {};
   VkDescriptorSet dsPackStream[2] = {};
   VkDescriptorSet dsEnhanceStream[2] = {};
 
-  VkCommandPool cmdPool = VK_NULL_HANDLE;
-  VkCommandBuffer cbPack[2] = {}, cbUnpack[2] = {};
-  VkFence fencePack[2] = {}, fenceUnpack[2] = {};
-  bool packInFlight[2] = {false, false};
-  bool unpackInFlight[2] = {false, false};
-  VkSemaphore semPackDone[2] = {};
-  std::vector<VkSemaphore> semDone;
-  std::vector<int> imgLastParity;
-  int parity = 0;
-  int npuSlot = 0;
+  std::vector<VkDescriptorSet> dsPack[2];
+  std::vector<VkDescriptorSet> dsPackFast[2];
+  
+  VkDescriptorSet dsUnpackScRgb[2][2] = {};
+  VkDescriptorSet dsUnpackTempScRgbWork[2] = {};
+  VkDescriptorSet dsScRgbWork[2] = {};
+  VkDescriptorSet dsCompareWork[2] = {};
 
-  uint64_t frames = 0;
-  double sumPack = 0, sumNpu = 0, sumUnpack = 0;
-  bool active = false;
+  /* Unified Enhance / EWA / 900p SSAA Resolve (kMode 0=1:1 AA, 1=EWA-Jinc2, 2=5:4 SSAA Lanczos2) */
+  bool enhancePipeInited = false;
+  VkDescriptorSetLayout dslEnhance = VK_NULL_HANDLE;
+  VkPipelineLayout plEnhance = VK_NULL_HANDLE;
+  VkPipeline pEnhance[3][2] = {}; // [kMode 0..2][kRcasOn 0..1]
+  bool enhanceResInited = false;
+  VkDescriptorPool enhanceDpool = VK_NULL_HANDLE;
+  std::vector<std::vector<VkDescriptorSet>> dsEnhanceVirtDir; // [vIdx][realIdx]
+  std::vector<VkDescriptorSet> dsEnhanceVirtTmp[2];           // [p][vIdx]
+  VkImage ssaaImg[2] = {};
+  VkDeviceMemory ssaaMem[2] = {};
+  VkImageView ssaaView[2] = {};
+  VkDescriptorSet dsUnpackSsaa[2][2] = {}; // [sl][p] -> ssaaView[p]
+  VkDescriptorSet dsEnhanceSsaaTmp[2] = {};
+  std::vector<VkDescriptorSet> dsEnhanceSsaaDir[2];
+  std::vector<VkDescriptorSet> dsEnhanceToSrCur; // [vIdx] -> srCurView (when native 1:1 enhance + temporal)
+
+  //End of shit we are going to move out  
+
+
+  //Shit that might change/truncate
 
   /* Live ON/OFF & live Performance<->Ultra hot-swap via VELA_NPUSR_LIVE_FILE */
   bool liveMode = false;
@@ -646,22 +540,23 @@ struct SwapState {
   VkDescriptorSet dsPostAaTmp[2] = {};
   std::vector<VkDescriptorSet> dsPostAaDir[2];
 
-  /* Unified Enhance / EWA / 900p SSAA Resolve (kMode 0=1:1 AA, 1=EWA-Jinc2, 2=5:4 SSAA Lanczos2) */
-  bool enhancePipeInited = false;
-  VkDescriptorSetLayout dslEnhance = VK_NULL_HANDLE;
-  VkPipelineLayout plEnhance = VK_NULL_HANDLE;
-  VkPipeline pEnhance[3][2] = {}; // [kMode 0..2][kRcasOn 0..1]
-  bool enhanceResInited = false;
-  VkDescriptorPool enhanceDpool = VK_NULL_HANDLE;
-  std::vector<std::vector<VkDescriptorSet>> dsEnhanceVirtDir; // [vIdx][realIdx]
-  std::vector<VkDescriptorSet> dsEnhanceVirtTmp[2];           // [p][vIdx]
-  VkImage ssaaImg[2] = {};
-  VkDeviceMemory ssaaMem[2] = {};
-  VkImageView ssaaView[2] = {};
-  VkDescriptorSet dsUnpackSsaa[2][2] = {}; // [sl][p] -> ssaaView[p]
-  VkDescriptorSet dsEnhanceSsaaTmp[2] = {};
-  std::vector<VkDescriptorSet> dsEnhanceSsaaDir[2];
-  std::vector<VkDescriptorSet> dsEnhanceToSrCur; // [vIdx] -> srCurView (when native 1:1 enhance + temporal)
+  //End of shit that might change/truncate
+  
+  VkCommandPool cmdPool = VK_NULL_HANDLE;
+  VkCommandBuffer cbPack[2] = {}, cbUnpack[2] = {};
+  VkFence fencePack[2] = {}, fenceUnpack[2] = {};
+  bool packInFlight[2] = {false, false};
+  bool unpackInFlight[2] = {false, false};
+  
+  VkSemaphore semPackDone[2] = {};
+  std::vector<VkSemaphore> semDone;
+  std::vector<int> imgLastParity;
+  int parity = 0;
+  int npuSlot = 0;
+
+  uint64_t frames = 0;
+  double sumPack = 0, sumNpu = 0, sumUnpack = 0;
+  bool active = false;
 
   /* Shared clockwork SHM with npufg */
   VelaClockworkShm* cw = nullptr;
@@ -673,11 +568,11 @@ struct SwapState {
   double nextRetryMs = 0.0;
 
   /* Detect whether VELA_NPUFG is actively interpolating (so we overlap SR NPU with VBlank when FG is off!) */
-  bool fgEnvPresent = false;
-  std::string fgLivePath;
-  uint64_t fgLiveStamp = 0;
-  double fgLastPoll = 0.0;
-  bool fgActive = false;
+  //bool fgEnvPresent = false; what is the difference between this and fgActive?
+  //Don't store this here std::string fgLivePath;
+  //uint64_t fgLiveStamp = 0; ?
+  //double fgLastPoll = 0.0; move this to a universal broadcast?
+  // bool fgActive = false; detect as a branch xomdwhere?
 
   /* 1-frame async background NPU worker (overlaps NPU SR 100% with game rendering!) */
   bool asyncSr = true;
@@ -695,7 +590,6 @@ struct SwapState {
   bool wroteBypassStatus = false;
   double lastNpuErrLogMs = -1e9;
   int srKickSlot = 0;
-  uint64_t srKickPackGen = 0;
   VkFence srWaitUnpack = VK_NULL_HANDLE;
   uint64_t srTargetFgSeq = 0;
   double srLastNpuMs = 0.0;
@@ -744,11 +638,13 @@ struct SwapState {
   VkFence fenceFlow[2] = {};
   bool flowInFlight[2] = {false, false};
 
+
   /* 10-bit RGB10A2 UBWC history ping-pong (zero 8-bit temporal stalling) */
   VkImage histImg[2] = {};
   VkDeviceMemory histMem[2] = {};
   VkImageView histView[2] = {};
-
+ //All of this should get moved out especially when temporal is optional and i havent personally tested it.
+ 
   VkDescriptorPool tDpool = VK_NULL_HANDLE;
   VkDescriptorSetLayout dslPyr = VK_NULL_HANDLE;
   VkDescriptorSetLayout dslPyrSpd = VK_NULL_HANDLE;
@@ -895,26 +791,22 @@ struct PassSwap {
   uint32_t targetOutW = 0, targetOutH = 0;
   VkFormat fmt = VK_FORMAT_UNDEFINED;
   VkColorSpaceKHR colorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
-  bool isHdrFloat = false;
-  bool canUpscaleRes = false;
-  bool canOverrideRes = false;
-  bool canEnhance = false;
-  uint32_t lastTriedOvH = 0;
+
+  
+  //uint32_t lastTriedOvH = 0;
   bool sentOod = false;
-  bool implicitStandby = false;
+  
+
+  //store on stack?
   std::string state = "idle_res";
-  std::string livePath;
-  std::string statusPath;
+  
   uint64_t liveStamp = 0;
+
+  //statically declare?
   double lastLivePoll = 0.0;
   double lastStatusWrite = 0.0;
+  bool implicitStandby = false;
 };
-
-static std::mutex gMu;
-static std::unordered_map<void*, InstData*> gInst;
-static std::unordered_map<void*, DevData*> gDev;
-static std::unordered_map<VkSwapchainKHR, std::shared_ptr<SwapState>> gSwap;
-static std::unordered_map<VkSwapchainKHR, std::shared_ptr<PassSwap>> gPassSwap;
 
 static VkPipelineCache ensureDevPipeCache(DevData* d) {
   if (!d) return VK_NULL_HANDLE;
@@ -1044,16 +936,10 @@ static void waitSrAsync(SwapState* s) {
   s->srCv.wait(lk, [&] { return !s->srPending || s->srStop; });
 }
 
-static inline void advanceAtomicMax(std::atomic<uint64_t>& a, uint64_t val) {
-  uint64_t cur = a.load(std::memory_order_acquire);
-  while (cur < val && !a.compare_exchange_weak(cur, val, std::memory_order_acq_rel, std::memory_order_acquire)) {}
-}
-
-static void kickSrAsync(SwapState* s, int slot, VkFence waitUnpack, uint64_t targetFgSeq = 0ULL, uint64_t packGen = 0ULL) {
+static void kickSrAsync(SwapState* s, int slot, VkFence waitUnpack, uint64_t targetFgSeq = 0ULL) {
   {
     std::lock_guard<std::mutex> lk(s->srMu);
     s->srKickSlot = slot;
-    s->srKickPackGen = packGen;
     s->srWaitUnpack = waitUnpack;
     s->srTargetFgSeq = targetFgSeq;
     s->srDone = false;
@@ -1062,51 +948,11 @@ static void kickSrAsync(SwapState* s, int slot, VkFence waitUnpack, uint64_t tar
   s->srCv.notify_one();
 }
 
-static bool isFgLiveActive(SwapState* s) {
-  if (s && s->cw && s->cw->fgPresent.load(std::memory_order_acquire) != 0) {
-    bool on = (s->cw->fgActiveNow.load(std::memory_order_acquire) != 0 &&
-               s->cw->fgBypassNow.load(std::memory_order_acquire) == 0);
-    s->fgActive = on;
-    return on;
-  }
-  if (!s->fgEnvPresent) return false;
-  if (s->fgLivePath.empty()) return true;
-  double now = now_ms();
-  if (now - s->fgLastPoll < 250.0) return s->fgActive;
-  s->fgLastPoll = now;
-  struct stat st{};
-  if (stat(s->fgLivePath.c_str(), &st) != 0) {
-    s->fgActive = false;
-    return false;
-  }
-  uint64_t stamp = ((uint64_t)st.st_mtim.tv_sec * 1000000000ULL + (uint64_t)st.st_mtim.tv_nsec) ^ ((uint64_t)st.st_size << 1);
-  if (stamp == s->fgLiveStamp) return s->fgActive;
-  s->fgLiveStamp = stamp;
-  bool on = false;
-  if (FILE* f = fopen(s->fgLivePath.c_str(), "r")) {
-    char buf[256];
-    while (fgets(buf, sizeof(buf), f)) {
-      const char* p = buf;
-      while (*p == ' ' || *p == '\t') ++p;
-      if (*p == '#' || *p == ';') continue;
-      const char* hit = strstr(p, "fg=");
-      if (hit && (hit == p || hit[-1] == ' ' || hit[-1] == '\t' || hit[-1] == ';' || hit[-1] == ',')) {
-        on = (atoi(hit + 3) != 0);
-        break;
-      }
-    }
-    fclose(f);
-  }
-  s->fgActive = on;
-  return on;
-}
-
 static void srWorkerLoop(DevData* d, SwapState* s) {
   prctl(PR_SET_TIMERSLACK, 1000ul, 0, 0, 0);
   pinWorkerOffPrimeCore();
   while (true) {
     int slot = 0;
-    uint64_t kickPackGen = 0;
     VkFence waitUnp = VK_NULL_HANDLE;
     uint64_t targetFgSeq = 0ULL;
     {
@@ -1114,18 +960,14 @@ static void srWorkerLoop(DevData* d, SwapState* s) {
       s->srCv.wait(lk, [&] { return s->srStop || s->srPending; });
       if (s->srStop) break;
       slot = s->srKickSlot;
-      kickPackGen = s->srKickPackGen;
       waitUnp = s->srWaitUnpack;
       targetFgSeq = s->srTargetFgSeq;
     }
     /* With pp2 (hardware ping-pong), waitUnp is NULL -> ZERO wait for previous GPU unpack!
-     * T-NPUSR v2 flow runs 100% on GPU overlapped with CuNNy -> ZERO NPU contention! */
+     * T-NPUSR v2 flow runs 100% on GPU overlapped with CuNNy -> ZERO NPU contention!?? */
     VkFence fences[2] = { s->fencePack[slot], waitUnp };
     uint32_t fCnt = (waitUnp != VK_NULL_HANDLE) ? 2u : 1u;
     VkResult wfRc = d->waitFences(d->dev, fCnt, fences, VK_TRUE, 1000000000ULL);
-    if (wfRc == VK_SUCCESS && slot >= 0 && slot < 2 && kickPackGen > 0ULL) {
-      advanceAtomicMax(s->packDoneGen[slot], kickPackGen);
-    }
     {
       std::lock_guard<std::mutex> lk(s->srMu);
       if (s->srStop) {
@@ -1230,27 +1072,6 @@ static double cpuNpuToPq(double enc) {
   double ym = std::pow(lin, m1);
   double pq = std::pow((c1 + c2 * ym) / (1.0 + c3 * ym), m2);
   return pq < 0.0 ? 0.0 : (pq > 1.0 ? 1.0 : pq);
-}
-
-static uint16_t floatToHalf(float f) {
-  uint32_t x = 0;
-  memcpy(&x, &f, sizeof(x));
-  uint32_t sign = (x >> 16) & 0x8000u;
-  int32_t exp = (int32_t)((x >> 23) & 0xFFu) - 127;
-  uint32_t mant = x & 0x7FFFFFu;
-  if (exp == 128) return (uint16_t)(sign | 0x7C00u | (mant ? 1u : 0u));
-  if (exp > 15) return (uint16_t)(sign | 0x7BFFu);
-  if (exp < -14) {
-    if (exp < -24) return (uint16_t)sign;
-    uint32_t full = mant | 0x800000u;
-    int shift = -14 - exp + 13;
-    uint32_t halfM = (full + (1u << (shift - 1))) >> shift;
-    return (uint16_t)(sign | halfM);
-  }
-  uint32_t hExp = (uint32_t)(exp + 15) << 10;
-  uint32_t hMant = (mant + 0x1000u) >> 13;
-  if (hMant == 0x400u) { hExp += 0x400u; hMant = 0; }
-  return (uint16_t)(sign | hExp | hMant);
 }
 
 static bool createPqLutResources(DevData* d, SwapState* s) {
@@ -2441,10 +2262,6 @@ static void teardownSwapState(DevData* d, SwapState* s) {
     s->srWorker.join();
   }
   if (d->devWaitIdle) d->devWaitIdle(d->dev);
-  for (int i = 0; i < 2; i++) {
-    advanceAtomicMax(s->packDoneGen[i], s->packSubmitGen[i].load(std::memory_order_acquire));
-    advanceAtomicMax(s->unpackDoneGen[i], s->unpackSubmitGen[i].load(std::memory_order_acquire));
-  }
   destroyExtraWave3Resources(d, s);
   destroyPostAaResources(d, s);
   destroyEnhanceResources(d, s);
@@ -2614,26 +2431,15 @@ static bool rebuildUnpackPipeline(DevData* d, SwapState* s) {
 }
 
 struct SrGraphCand {
-  std::string sock;
+  ;
   uint32_t inW, inH, outW, outH;
 };
 
 static bool inferGraphDims(uint64_t b0, uint64_t b1, const std::string& sock,
                            uint32_t& inW, uint32_t& inH, uint32_t& outW, uint32_t& outH) {
-  struct Known { uint32_t iw, ih, ow, oh; };
-  static const Known kKnown[] = {
-    {960,  540, 1920, 1080},
-    {1280, 720, 1920, 1080},
-    {960,  600, 1920, 1200},
-    {1280, 800, 1920, 1200},
-    {640,  360, 1280, 720},
-    {1280, 720, 2560, 1440},
-    {1280, 800, 2560, 1600},
-    {1712, 960, 2560, 1440},
-    {1708, 960, 2560, 1440},
-    {1920, 1080, 2560, 1440},
-    {1440, 900, 2880, 1800},
-  };
+
+
+  //This seems to calculate and enable repacking based on not tensor size, but input resolution? Does it again on tensor size later on
   for (const auto& k : kKnown) {
     uint64_t inRgb  = (uint64_t)k.iw * k.ih * 3;
     uint64_t inS2d4 = (uint64_t)(k.iw / 4) * (k.ih / 4) * 64;
@@ -2786,273 +2592,12 @@ static bool detectDisplayRes(uint32_t& outW, uint32_t& outH) {
   return false;
 }
 
-static std::vector<SrGraphCand> buildSrCandidates(const SwapState* s, const std::string& model) {
-  bool wantCunnyHq = (model == "cunny_hq");
-  bool wantCunny   = (model == "cunny" || wantCunnyHq);
-  bool wantUltra   = (model == "sesr");
-  const char* sockEnv = getenv("VELA_NPUSR_SOCK");
-  std::vector<SrGraphCand> candidates;
-  auto add540 = [&]() {
-    if (wantCunnyHq) {
-      candidates.push_back({"fsr4npud_cunny_8x32_540_d2s2",   960, 540, 1920, 1080});
-      candidates.push_back({"fsr4npud_cunny_4x32_540_d2s2",   960, 540, 1920, 1080});
-      candidates.push_back({"fsr4npud_cunny_m2x_540_d2s2",    960, 540, 1920, 1080});
-    } else if (wantCunny) {
-      candidates.push_back({"fsr4npud_cunny_4x32_540_d2s2",   960, 540, 1920, 1080});
-      candidates.push_back({"fsr4npud_cunny_m2x_540_d2s2",    960, 540, 1920, 1080});
-    } else if (wantUltra) {
-      candidates.push_back({"fsr4npud_sesr_m11_540_d2s2_fast", 960, 540, 1920, 1080});
-      candidates.push_back({"fsr4npud_sesr_xl_540_aimet_c64",  960, 540, 1920, 1080});
-      candidates.push_back({"fsr4npud_sesr_xl_540",            960, 540, 1920, 1080});
-    }
-    candidates.push_back({"fsr4npud_qsr_m2x_540_d2s2",      960, 540, 1920, 1080});
-    candidates.push_back({"fsr4npud_qsr_m2x_540_aimet_c64", 960, 540, 1920, 1080});
-    candidates.push_back({"fsr4npud_qsr_m2x_540_c64",       960, 540, 1920, 1080});
-    candidates.push_back({"fsr4npud_qsr_m2x_540_qat",       960, 540, 1920, 1080});
-  };
-  auto add720 = [&]() {
-    if (wantCunnyHq) {
-      candidates.push_back({"fsr4npud_cunny8x32_m15x_720_d2s3", 1280, 720, 1920, 1080});
-      candidates.push_back({"fsr4npud_cunny4x32_m15x_720_d2s3", 1280, 720, 1920, 1080});
-      candidates.push_back({"fsr4npud_cunny_m15x_720_d2s3",     1280, 720, 1920, 1080});
-    } else if (wantCunny) {
-      candidates.push_back({"fsr4npud_cunny4x32_m15x_720_d2s3", 1280, 720, 1920, 1080});
-      candidates.push_back({"fsr4npud_cunny_m15x_720_d2s3",     1280, 720, 1920, 1080});
-    } else if (wantUltra) {
-      candidates.push_back({"fsr4npud_sesr_m11_720_d2s3", 1280, 720, 1920, 1080});
-    }
-    candidates.push_back({"fsr4npud_qsr_l15x_720_v2",     1280, 720, 1920, 1080});
-    candidates.push_back({"fsr4npud_qsr_m15x_720_f32_v2", 1280, 720, 1920, 1080});
-    candidates.push_back({"fsr4npud_qsr_m15x_720_v2",     1280, 720, 1920, 1080});
-    candidates.push_back({"fsr4npud_qsr_m15x_720",        1280, 720, 1920, 1080});
-  };
-  auto add600_1200 = [&]() {
-    if (wantCunnyHq) {
-      candidates.push_back({"fsr4npud_cunny8x32_m2x_600_d2s2", 960, 600, 1920, 1200});
-      candidates.push_back({"fsr4npud_cunny4x32_m2x_600_d2s2", 960, 600, 1920, 1200});
-    } else if (wantCunny) {
-      candidates.push_back({"fsr4npud_cunny4x32_m2x_600_d2s2", 960, 600, 1920, 1200});
-    }
-  };
-  auto add800_1200 = [&]() {
-    if (wantCunnyHq) {
-      candidates.push_back({"fsr4npud_cunny8x32_m15x_800_d2s3", 1280, 800, 1920, 1200});
-      candidates.push_back({"fsr4npud_cunny4x32_m15x_800_d2s3", 1280, 800, 1920, 1200});
-    } else if (wantCunny) {
-      candidates.push_back({"fsr4npud_cunny4x32_m15x_800_d2s3", 1280, 800, 1920, 1200});
-    }
-  };
-  auto add360 = [&]() {
-    if (wantCunny) {
-      candidates.push_back({"fsr4npud_cunny_m2x_360_d2s2",    640, 360, 1280, 720});
-    } else if (wantUltra) {
-      candidates.push_back({"fsr4npud_qsr_l2x_360_qat", 640, 360, 1280, 720});
-    }
-    candidates.push_back({"fsr4npud_qsr_m2x_360_d2s2",      640, 360, 1280, 720});
-    candidates.push_back({"fsr4npud_qsr_m2x_360_aimet_c64", 640, 360, 1280, 720});
-    candidates.push_back({"fsr4npud_qsr_m2x_360_c64",       640, 360, 1280, 720});
-    candidates.push_back({"fsr4npud_qsr_m2x_360_qat",       640, 360, 1280, 720});
-  };
-  auto add1080_1440 = [&]() {
-    if (wantCunnyHq) {
-      candidates.push_back({"fsr4npud_cunny8x32_m133x_1080_d2s2", 1920, 1080, 2560, 1440});
-    }
-    if (wantCunny || wantCunnyHq) {
-      candidates.push_back({"fsr4npud_cunny_m133x_1080_d2s2", 1920, 1080, 2560, 1440});
-    }
-  };
-  auto add900_1800 = [&]() {
-    if (wantCunnyHq) {
-      candidates.push_back({"fsr4npud_cunny8x32_m2x_900_d2s2", 1440, 900, 2880, 1800});
-    }
-    if (wantCunny || wantCunnyHq) {
-      candidates.push_back({"fsr4npud_cunny_m2x_900_d2s2", 1440, 900, 2880, 1800});
-    }
-  };
-  auto add720_1440 = [&]() {
-    if (wantCunnyHq) {
-      candidates.push_back({"fsr4npud_cunny8x32_m2x_720_d2s2", 1280, 720, 2560, 1440});
-      candidates.push_back({"fsr4npud_cunny4x32_m2x_720_d2s2", 1280, 720, 2560, 1440});
-      candidates.push_back({"fsr4npud_cunny_m2x_720_d2s2",     1280, 720, 2560, 1440});
-    } else if (wantCunny) {
-      candidates.push_back({"fsr4npud_cunny4x32_m2x_720_d2s2", 1280, 720, 2560, 1440});
-      candidates.push_back({"fsr4npud_cunny_m2x_720_d2s2",     1280, 720, 2560, 1440});
-    }
-  };
-  auto add800_1600 = [&]() {
-    if (wantCunny) {
-      candidates.push_back({"fsr4npud_cunny_m2x_800_d2s2", 1280, 800, 2560, 1600});
-    }
-  };
-  auto add960_1440 = [&]() {
-    if (wantCunnyHq) {
-      /* v79/v81 only: Pkg 37 stages cunny8x32_m15x_960_1712_d2s3 only on v79/v81; v73 falls back automatically to 4x24! */
-      candidates.push_back({"fsr4npud_cunny8x32_m15x_960_1712_d2s3", 1712, 960, 2560, 1440});
-      candidates.push_back({"fsr4npud_cunny_m15x_960_1712_d2s3",     1712, 960, 2560, 1440});
-      candidates.push_back({"fsr4npud_cunny_m15x_960_d2s3_area",     1708, 960, 2560, 1440});
-    } else if (wantCunny) {
-      /* Wave 2 Crouton-8 width-aligned 1712x960 -> 2568x1440 (cropped cleanly to 2560x1440 in unpack_d2s3, 0 pending_dummy_ops, 25/25 bit-exact) */
-      candidates.push_back({"fsr4npud_cunny_m15x_960_1712_d2s3", 1712, 960, 2560, 1440});
-      candidates.push_back({"fsr4npud_cunny_m15x_960_d2s3_area", 1708, 960, 2560, 1440});
-    }
-  };
+//this removes at least hundred LOC... nice
+static int updateModel(const SwapState* s, char const model) {
 
-  double inAR = (s->inH > 0) ? ((double)s->inW / (double)s->inH) : 1.7778;
-  bool is16x9In = (inAR >= 1.70);
-  bool is4x3OrSquareIn = (inAR > 0.0 && inAR < 1.45);
-  uint32_t effInW = s->inW;
-  uint32_t effInH = s->inH;
-  if (s->overrideInH > 0 && s->overrideInH < s->inH) {
-    effInH = s->overrideInH;
-    effInW = (uint32_t)lround((double)effInH * inAR);
-  }
-
-  if (sockEnv && sockEnv[0]) {
-    candidates.push_back({sockEnv, 0, 0, 0, 0});
-  } else if (is900To1080Dims(s->inW, s->inH, s->outW, s->outH, s->overrideInH)) {
-    /* Solo 900p->1080p NPU SSAA: use 960p->1440p (1712x960->2560x1440 d2s3) + 5:4 EWA-Lanczos2 resolve; never downscale to 720p! */
-    add960_1440();
-  } else if (effInW == 640 && effInH == 360) {
-    /* Exact 640x360: route through shipped 360p->720p 2x CuNNy + swapchain blit (+1.62/+1.66 dB vs GPU 3x!) */
-    add360();
-    add540();
-  } else if (s->outW <= 1366 && s->outH <= 800) {
-    add360();
-    add540();
-  } else if (s->outW >= 2400 && s->outH >= 1520) {
-    /* 1600p / 1800p (2560x1600, 2880x1800): prefer native >=input graphs first; never crush 1080p/900p inputs down to 960p/800p. */
-    if (effInW >= 1800 && effInH >= 1000) add1080_1440();
-    if (!is16x9In && effInW >= 1360 && effInH >= 850 && s->outW >= 2800 && s->outH >= 1750) add900_1800();
-    if (is16x9In) {
-      bool prefer960 = (effInW >= 1500 && effInH >= 840);
-      if (prefer960) { add960_1440(); add720_1440(); }
-      else           { add720_1440(); add960_1440(); }
-      add800_1600();
-      add720();
-      add540();
-    } else {
-      add800_1600();
-      add720_1440();
-      add720();
-      add540();
-    }
-  } else if (s->outW >= 2400 && s->outH >= 1350) {
-    /* 1440p (2560x1440 monitors/tablets): prefer native 1080p->1440p when input >=1000p, else 960p->1440p 1.5x or 720p->1440p 2x */
-    if (effInW >= 1800 && effInH >= 1000) add1080_1440();
-    bool prefer960 = (effInW >= 1500 && effInH >= 840);
-    if (prefer960) {
-      add960_1440();
-      add720_1440();
-    } else {
-      add720_1440();
-      add960_1440();
-    }
-    add720();
-    add540();
-  } else if (s->outW >= 1800 && s->outH >= 1150) {
-    /* 16:10 1200p (1920x1200): if input is 16:9, prefer 16:9 graphs (+ clean letterbox); else native 16:10 600p/800p->1200p */
-    bool prefer15x1200 = (effInW > 968 && effInH > 604);
-    bool prefer15x1080 = (effInW > 968 && effInH > 544);
-    if (is16x9In) {
-      if (prefer15x1080) { add720(); add540(); }
-      else               { add540(); add720(); }
-      add600_1200();
-      add800_1200();
-    } else if (prefer15x1200) {
-      add800_1200();
-      add600_1200();
-      add720();
-      add540();
-    } else {
-      add600_1200();
-      add800_1200();
-      add540();
-      add720();
-    }
-  } else {
-    /* 1080p / ultrawide display: pick 1.5x (1280x720 -> 1920x1080) whenever input > 540p (e.g. 576p/648p/720p) to avoid Moire beat downscale! */
-    bool prefer15x = (effInW > 968 && effInH > 544);
-    if (prefer15x) {
-      add720();
-      add540();
-    } else {
-      add540();
-      add720();
-    }
-  }
-  if (!(sockEnv && sockEnv[0]) && !candidates.empty()) {
-    std::vector<SrGraphCand> filtered;
-    filtered.reserve(candidates.size());
-    for (const auto& c : candidates) {
-      if (is4x3OrSquareIn && c.inW > 0 && c.inH > 0) {
-        double candAR = (double)c.inW / (double)c.inH;
-        if (candAR >= 1.50) continue;
-      }
-      if (s->overrideInH == 0 && c.inW > 0 && c.inH > 0 && (c.inW < effInW || c.inH < effInH)) {
-        continue;
-      }
-      filtered.push_back(c);
-    }
-    candidates.swap(filtered);
-  }
-  return candidates;
-}
-
-enum class LiveProbeResult {
-  Ready,
-  SameActive,
-  NoCompatibleGraph,
-  DaemonDown,
-  Unknown
-};
-
-static LiveProbeResult probeLiveSrCandidate(const SwapState* s, const std::string& model, std::string& outSock) {
-  outSock.clear();
-  std::vector<SrGraphCand> all = buildSrCandidates(s, model);
-  std::vector<SrGraphCand> compat;
-  compat.reserve(all.size());
-  for (const auto& c : all) {
-    if (c.outW == 0 || (c.outW == s->netOutW && c.outH == s->netOutH)) {
-      compat.push_back(c);
-    }
-  }
-  if (compat.empty()) return LiveProbeResult::NoCompatibleGraph;
-
-  FILE* f = fopen("/proc/net/unix", "r");
-  if (!f) return LiveProbeResult::Unknown;
-
-  const char* sockEnv = getenv("VELA_NPUSR_SOCK");
-  std::string customBare = (sockEnv && sockEnv[0]) ? stripAtPrefix(sockEnv) : "";
-  std::unordered_set<std::string> listening;
-  bool daemonUp = false;
-  char line[512];
-  while (fgets(line, sizeof(line), f)) {
-    unsigned long flags = 0;
-    char path[256] = {};
-    if (sscanf(line, "%*x: %*x %*x %lx %*x %*x %*u %255s", &flags, path) == 2 && path[0] == '@') {
-      if ((flags & 0x10000ul) != 0) {
-        std::string bare(path + 1);
-        listening.insert(bare);
-        if (bare.rfind("fsr4npud_", 0) == 0 || (!customBare.empty() && bare == customBare)) {
-          daemonUp = true;
-        }
-      }
-    }
-  }
-  fclose(f);
-
-  if (!daemonUp) return LiveProbeResult::DaemonDown;
-
-  std::string curSock = stripAtPrefix(s->activeSock);
-  for (const auto& c : compat) {
-    std::string bare = stripAtPrefix(c.sock);
-    if (listening.find(bare) != listening.end()) {
-      outSock = bare;
-      if (bare == curSock) return LiveProbeResult::SameActive;
-      return LiveProbeResult::Ready;
-    }
-  }
-  return LiveProbeResult::NoCompatibleGraph;
+	//TODO: replaces buildSrCandidates
+	
+  return 0; // return an error code, or somethin like SUCCESS or NOT FOUND, etc.
 }
 
 static bool connectSrNpuBuf(DevData* d, SwapState* s, const std::string& model, std::string& outSock, bool isLive = false) {
@@ -3060,19 +2605,8 @@ static bool connectSrNpuBuf(DevData* d, SwapState* s, const std::string& model, 
     logNpuDaemonDown();
     return false;
   }
-  bool wantUltra = (model == "sesr");
-  std::vector<SrGraphCand> candidates = buildSrCandidates(s, model);
-  if (isLive && s->active) {
-    std::vector<SrGraphCand> filtered;
-    filtered.reserve(candidates.size());
-    for (const auto& c : candidates) {
-      if (c.outW == 0 || (c.outW == s->netOutW && c.outH == s->netOutH)) {
-        filtered.push_back(c);
-      }
-    }
-    candidates.swap(filtered);
-  }
-  if (candidates.empty()) return false;
+  updateModel(s, model);
+  //20 LOC saved
 
   fsr4npu* newNpu = nullptr;
   fsr4npu_info info{};
@@ -3080,15 +2614,17 @@ static bool connectSrNpuBuf(DevData* d, SwapState* s, const std::string& model, 
   /* Non-blocking single pass on live reconnect (zero 300 ms Present-thread usleep freeze!) */
   double deadline = isLive ? 0.0 : (now_ms() + 800.0);
   for (;;) {
-    for (size_t ci = 0; ci < candidates.size(); ci++) {
-      if (fsr4npu_connect(candidates[ci].sock.c_str(), 0, &newNpu, &info) == 0) {
-        chosen = candidates[ci];
-        if (ci > 0) {
-          LOGF("Graph @%s unavailable -> fell back to @%s", candidates[0].sock.c_str(), chosen.sock.c_str());
-        }
-        break;
-      }
-    }
+  	// Weird and redundant check maybe? double check this.
+  	
+    // for (size_t ci = 0; ci < candidates.size(); ci++) {
+    //   if (fsr4npu_connect(candidates[ci].sock.c_str(), 0, &newNpu, &info) == 0) {
+    //     chosen = candidates[ci];
+    //     if (ci > 0) {
+    //       LOGF("Graph @%s unavailable -> fell back to @%s", candidates[0].sock.c_str(), chosen.sock.c_str());
+    //     }
+    //     break;
+    //   }
+    // }
     if (newNpu) break;
     if (isLive) {
       LOGF("Live connect to @%s unavailable -> will retry on backoff", candidates[0].sock.c_str());
@@ -3101,20 +2637,25 @@ static bool connectSrNpuBuf(DevData* d, SwapState* s, const std::string& model, 
     }
     usleep(remMs < 50.0 ? (useconds_t)(remMs * 1000.0) : 50000u);
   }
+  
   std::string sockName = chosen.sock;
+  
   uint32_t netInW = chosen.inW, netInH = chosen.inH, netOutW = chosen.outW, netOutH = chosen.outH;
+  
   if (netInW == 0 && !inferGraphDims(info.bytes[0], info.bytes[1], sockName, netInW, netInH, netOutW, netOutH)) {
     LOGF("Graph @%s unknown tensor sizes (%llu / %llu)", sockName.c_str(),
          (unsigned long long)info.bytes[0], (unsigned long long)info.bytes[1]);
     fsr4npu_close(newNpu);
     return false;
   }
+  
   if (s->active && (netOutW != s->netOutW || netOutH != s->netOutH)) {
     LOGF("Live switch @%s output %ux%u != active %ux%u -> keeping current graph",
          sockName.c_str(), netOutW, netOutH, s->netOutW, s->netOutH);
     fsr4npu_close(newNpu);
     return false;
   }
+  
   int newFd = -1;
   uint64_t newTot = 0, newOff[FSR4NPU_MAXT] = {}, newIn1 = 0, newOut1 = 0;
   bool wantPp2 = !(getenv("VELA_NPUSR_NO_PP2") && atoi(getenv("VELA_NPUSR_NO_PP2")) != 0);
@@ -3126,30 +2667,65 @@ static bool connectSrNpuBuf(DevData* d, SwapState* s, const std::string& model, 
     fsr4npu_close(newNpu);
     return false;
   }
+
+  //Vela calculates the repacking method based on the incoming and outgoing tensor graph sizes.
+  //Vela is able to pack and unpack the framebuffer via a shader to send to and receive from the NPU.
+  //Documenting this to my understanding for better information.
+
+  //Passthrough RGB: Width, Height, and 3 channels(RGB) ; basically sending the full frame to the NPU
   uint64_t wantInRgb = (uint64_t)netInW * netInH * 3;
+
+  //The framebuffer is packed with a space-to-depth shader. Width, Height is truncated and utilizes a magnitude of more channels.
+  //This is done to lower memory bandwidth while simultaneously raising compute throughput of the NPU
   uint64_t wantInS2d4 = (uint64_t)(netInW / 4) * (netInH / 4) * 64;
+
+  //The NPU gave us an RGB framebuffer, we are going to spit it right back out, directly.
   uint64_t wantOutRgb = (uint64_t)netOutW * netOutH * 3;
+
+  //Same thing but we got an alpha channel out of it.
   uint64_t wantOutRgba4 = (uint64_t)netOutW * netOutH * 4;
+
+  //From here after sending in the packed s2d4 we have to unpack what the NPU spit back out with an unpacking shader.
   uint64_t wantOutD2s2 = (uint64_t)(netOutW / 2) * (netOutH / 2) * 16;
   uint64_t wantOutD2s3 = (uint64_t)(netInW / 2) * (netInH / 2) * 32;
-  bool isS2d4 = false, isD2s2 = false, isD2s3 = false, isRgba4 = false, inOk = false;
+  uint64_t wantOutD2s3_3x = (uint64_t)netInW * netInH * 32;
+  uint64_t wantOutD2s4_48 = (uint64_t)(netOutW / 4) * (netOutH / 4) * 48;
+  uint64_t wantOutD2s4_64 = (uint64_t)(netOutW / 4) * (netOutH / 4) * 64;
+
+  //Stop doing this. Instead of double branching just branch right as we confirm
+  //bool isS2d4 = false, isD2s2 = false, isD2s3 = false, isD2s3_3x = false, isD2s4 = false, isD2s4Crouton64 = false, isRgba4 = false, inOk = false;
+
+  //Vela basically checks against the tensor sizes. 
   if (info.bytes[0] == wantInS2d4 && (netInW % 4 == 0) && (netInH % 4 == 0)) {
     isS2d4 = true; inOk = true;
   } else if (info.bytes[0] == wantInRgb) {
     isS2d4 = false; inOk = true;
   }
+
+  //Candidates for whether d2s3 shader is fine to use based off of resolution. Blocking this for now as I need to research more on repacking
+  // and writing shaders to properly rewrite this.
+  /*
   bool d2s3ShapeOk = ((netInW == 1280 && netInH == 720 && netOutW == 1920 && netOutH == 1080) ||
                       (netInW == 1280 && netInH == 800 && netOutW == 1920 && netOutH == 1200) ||
                       (netInW == 1712 && netInH == 960 && (netOutW == 2560 || netOutW == 2568) && netOutH == 1440) ||
                       (netInW == 1708 && netInH == 960 && netOutW == 2560 && netOutH == 1440));
-  if (inOk && info.bytes[1] == wantOutD2s3 && d2s3ShapeOk) {
+  bool d2s3_3xOk = (netOutW == netInW * 3u && netOutH == netInH * 3u);
+  bool d2s4Ok    = ((netOutW % 4u == 0u) && (netOutH % 4u == 0u) &&
+                    (netOutW == netInW * 4u || (netInW == 480 && netInH == 272 && netOutW == 1920 && netOutH == 1080)));
+ */
+ 
+  if (inOk && info.bytes[1] == wantOutD2s3_3x && d2s3_3xOk) {
+    isD2s3 = true; isD2s3_3x = true;
+  } else if (inOk && info.bytes[1] == wantOutD2s3 && d2s3ShapeOk) {
     isD2s3 = true;
+  } else if (inOk && (info.bytes[1] == wantOutD2s4_48 || info.bytes[1] == wantOutD2s4_64) && d2s4Ok) {
+    isD2s4 = true; isD2s4Crouton64 = (info.bytes[1] == wantOutD2s4_64);
   } else if (inOk && info.bytes[1] == wantOutD2s2 && (netOutW % 2 == 0) && (netOutH % 2 == 0) && sockName.find("d2s2") != std::string::npos) {
     isD2s2 = true;
   } else if (inOk && info.bytes[1] == wantOutRgba4) {
     isRgba4 = true;
   } else if (inOk && info.bytes[1] == wantOutRgb) {
-    isD2s2 = false; isD2s3 = false; isRgba4 = false;
+    isD2s2 = false; isD2s3 = false; isD2s3_3x = false; isD2s4 = false; isRgba4 = false;
   } else {
     LOGF("Graph @%s tensor size mismatch (%llu/%llu vs %llu/%llu)", sockName.c_str(),
          (unsigned long long)info.bytes[0], (unsigned long long)info.bytes[1],
@@ -3203,6 +2779,8 @@ static bool connectSrNpuBuf(DevData* d, SwapState* s, const std::string& model, 
   bool oldS2d4 = s->isS2d4;
   bool oldD2s2 = s->isD2s2;
   bool oldD2s3 = s->isD2s3;
+  bool oldD2s3_3x = s->isD2s3_3x;
+  bool oldD2s4 = s->isD2s4;
   bool oldRgba4 = s->isRgba4;
   s->npu = newNpu; s->firstNpuDone = false; s->dmabufFd = newFd; s->npuTot = newTot;
   for (int k = 0; k < FSR4NPU_MAXT; k++) s->npuOff[k] = newOff[k];
@@ -3211,20 +2789,25 @@ static bool connectSrNpuBuf(DevData* d, SwapState* s, const std::string& model, 
   s->outOff[0] = newOff[1]; s->outOff[1] = hasPp2 ? newOut1 : newOff[1];
   s->npuBytes[0] = info.bytes[0]; s->npuBytes[1] = info.bytes[1];
   s->netInW = netInW; s->netInH = netInH; s->netOutW = netOutW; s->netOutH = netOutH;
-  s->isS2d4 = isS2d4; s->isD2s2 = isD2s2; s->isD2s3 = isD2s3; s->isRgba4 = isRgba4;
+  s->isS2d4 = isS2d4; s->isD2s2 = isD2s2; s->isD2s3 = isD2s3; s->isD2s3_3x = isD2s3_3x;
+  s->isD2s4 = isD2s4; s->isD2s4Crouton64 = isD2s4Crouton64; s->isRgba4 = isRgba4;
   s->npuBuf = newBuf; s->npuMem = newMem;
   s->srModel = model;
-  s->wantUltra = wantUltra;
   s->activeSock = sockName;
+  
+  //Ok here it basically switches between packing or unpacking
   if (s->active && (isS2d4 != oldS2d4)) {
     rebuildPackPipeline(d, s);
   }
-  if (s->active && (isRgba4 != oldRgba4 || isD2s2 != oldD2s2 || isD2s3 != oldD2s3)) {
+  if (s->active && (isRgba4 != oldRgba4 || isD2s2 != oldD2s2 || isD2s3 != oldD2s3 || isD2s3_3x != oldD2s3_3x || isD2s4 != oldD2s4)) {
     rebuildUnpackPipeline(d, s);
   }
   outSock = sockName;
   return true;
 }
+
+
+
 
 static void rebindSrDescriptors(DevData* d, SwapState* s) {
   for (int sl = 0; sl < 2; sl++) {
@@ -3301,16 +2884,19 @@ static void rebindSrDescriptors(DevData* d, SwapState* s) {
 
 static bool initSwapNpu(DevData* d, SwapState* s, const VkSwapchainCreateInfoKHR* origCI) {
   s->cw = cwAttachOrCreate();
-  std::string wantModel = "cunny";
+  int wantModel = 2; // in order 0,4, off, qsr, CuNNy, SESR, enhance
+  bool wantUltra = 0; //Does nothing if QSR is selected, CuNNy8x32 istead of CuNNy4x32, SESR-XL instead of SESR-M5
+  
   if (const char* me = getenv("VELA_NPUSR_MODEL"); me && me[0]) {
-    std::string nm = normalizeSrModel(me);
-    if (!nm.empty() && nm != "off") wantModel = nm;
-  } else if (getenv("VELA_NPUSR_ULTRA") && atoi(getenv("VELA_NPUSR_ULTRA")) != 0) {
-    wantModel = "sesr";
+    wantModel = parse_Settings(me);
+    //or? wantModel = parse_Settings(getenv("VELA_NPUSR_MODEL"));
+  }
+  if (getenv("VELA_NPUSR_ULTRA") && atoi(getenv("VELA_NPUSR_ULTRA")) != 0) {
+    wantUltra = 1;
   }
 
   const char* fgEnv = getenv("VELA_NPUFG");
-  const char* fgDis = getenv("DISABLE_VELA_NPUFG");
+  //const char* fgDis = getenv("DISABLE_VELA_NPUFG"); removing this because it is straight up confusing and feels redundant
   s->fgEnvPresent = (fgEnv && atoi(fgEnv) != 0) && !(fgDis && atoi(fgDis) != 0);
   if (const char* flp = getenv("VELA_NPUFG_LIVE_FILE"); flp && flp[0]) {
     s->fgLivePath = flp;
@@ -3323,35 +2909,7 @@ static bool initSwapNpu(DevData* d, SwapState* s, const VkSwapchainCreateInfoKHR
   std::string livePathStr;
   bool implicitStandby = false;
   resolveSrLiveContext(livePathStr, implicitStandby);
-  int livePreAA = -1;
-  int liveEdgeAA = -1;
-  int liveTemporal = -1;
-  float liveTemporalAlpha = -1.0f;
-  int liveFlowMode = -1;
-  int liveSharp = -1;
-  int liveCompare = -1;
-  int liveDeblock = -1;
-  if (!livePathStr.empty()) {
-    s->liveMode = true;
-    s->livePath = livePathStr;
-    s->statusPath = statusPathFromLive(s->livePath);
-    struct stat st{};
-    if (stat(s->livePath.c_str(), &st) == 0) {
-      s->liveStamp = ((uint64_t)st.st_mtim.tv_sec * 1000000000ULL + (uint64_t)st.st_mtim.tv_nsec) ^ ((uint64_t)st.st_size << 1);
-      LiveCfg lc = readLiveCfg(s->livePath);
-      std::string nm = normalizeSrModel(lc.sr);
-      if (nm == "off") s->srEnabled = false;
-      else if (!nm.empty()) { s->srEnabled = true; wantModel = nm; }
-      livePreAA = lc.preAA;
-      liveEdgeAA = lc.edgeAA;
-      liveTemporal = lc.temporal;
-      liveTemporalAlpha = lc.temporalAlpha;
-      liveFlowMode = lc.flowMode;
-      liveSharp = lc.sharp;
-      liveCompare = lc.compare;
-      liveDeblock = lc.deblock;
-    }
-  }
+  
   if (!s->srEnabled) {
     LOGF("initSwapNpu: live file sr=off before NPU connect -> standby passthrough");
     return false;
@@ -3366,25 +2924,19 @@ static bool initSwapNpu(DevData* d, SwapState* s, const VkSwapchainCreateInfoKHR
   if (liveDeblock >= 0) {
     s->streamDeblock = liveDeblock;
   } else if (const char* de = getenv("VELA_NPUSR_DEBLOCK"); de && de[0]) {
-    s->streamDeblock = std::clamp(atoi(de), 0, 4);
+    s->streamDeblock = std::clamp(atoi(de), 0, 3);
   } else {
     s->streamDeblock = 0;
   }
   bool is900Pair = is900To1080Dims(s->inW, s->inH, s->outW, s->outH, s->overrideInH);
   std::string sockName;
   if (wantModel == "enhance") {
-    s->srModel = "enhance";
-    s->wantUltra = false;
-    s->hasNpuPipe = false;
-    s->is900SsaaCapable = false;
     s->netInW = s->inW; s->netInH = s->inH;
     s->netOutW = s->outW; s->netOutH = s->outH;
     sockName = (s->inW == s->outW && s->inH == s->outH) ? "enhance_0ms" : "ewa_jinc2_0ms";
     s->activeSock = sockName;
   } else if (is900Pair && s->fgActive) {
     /* 900p->1080p + FG active at startup: start directly on 0.00ms NPU GPU EWA-Jinc2 so FG owns 100% of NPU */
-    s->srModel = wantModel;
-    s->hasNpuPipe = false;
     s->is900SsaaCapable = false;
     s->netInW = s->inW; s->netInH = s->inH;
     s->netOutW = s->outW; s->netOutH = s->outH;
@@ -3393,11 +2945,8 @@ static bool initSwapNpu(DevData* d, SwapState* s, const VkSwapchainCreateInfoKHR
   } else if (!connectSrNpuBuf(d, s, wantModel, sockName)) {
     bool gpuEwaFallback = is900Pair || (s->inW < s->outW && s->inH < s->outH && isNpuDaemonListening());
     if (gpuEwaFallback) {
-      /* No non-downscaling / aspect-compatible NPU graph (e.g. 1080p->1440p, 900p->1080p, 4:3) -> crisp 0ms GPU EWA-Jinc2 */
-      LOGF("No non-downscaling NPU graph for %ux%u->%ux%u (model=%s) -> using 0ms GPU ewa_jinc2_0ms",
+      LOGF("No non-downscaling NPU graph for %ux%u->%ux%u (model=%s) -> Falling back to using the ewa_jinc2_0ms path for upscaling on the GPU",
            s->inW, s->inH, s->outW, s->outH, wantModel.c_str());
-      s->srModel = wantModel;
-      s->hasNpuPipe = false;
       s->is900SsaaCapable = false;
       s->netInW = s->inW; s->netInH = s->inH;
       s->netOutW = s->outW; s->netOutH = s->outH;
@@ -3407,7 +2956,6 @@ static bool initSwapNpu(DevData* d, SwapState* s, const VkSwapchainCreateInfoKHR
       return false;
     }
   } else {
-    s->hasNpuPipe = true;
     s->is900SsaaCapable = is900Pair && !s->isScRgb;
   }
 
@@ -3430,9 +2978,13 @@ static bool initSwapNpu(DevData* d, SwapState* s, const VkSwapchainCreateInfoKHR
   }
   if (liveFlowMode >= 0) s->flowMode = liveFlowMode;
 
-  /* Default Edge Smoothing = Off (0: sharp + fast pack_s2d4_fast path, skips enhance_resolve/postAaImg, -43% GPU insns).
-   * Overridable live via VELA_NPUSR_EDGEAA or live edgeaa= (1 = Pre-AA, 2 = Pre+Post AA). */
-  s->edgeAA = 0;
+  /* TODO */
+  bool exact2x = (s->hasNpuPipe && s->inW == s->netInW && s->inH == s->netInH && s->netOutW == s->netInW * 2 && s->netOutH == s->netInH * 2);
+  bool ov2x    = (s->hasNpuPipe && s->sameExtentOverride && s->netOutW == s->netInW * 2 && s->netOutH == s->netInH * 2);
+
+  s->edgeAA = (s->hasNpuPipe && !s->is900SsaaCapable)
+      ? (((exact2x || ov2x) && isCunny) ? 2 : (exact2x ? 1 : (isCunny ? 2 : 0)))
+      : ((s->srModel == "enhance" && s->inW < s->outW) ? 2 : 0);
   s->edgeAAExplicit = false;
   s->preAAExplicit = false;
   if (const char* eaEnv = getenv("VELA_NPUSR_EDGEAA"); eaEnv && eaEnv[0]) {
@@ -3454,25 +3006,15 @@ static bool initSwapNpu(DevData* d, SwapState* s, const VkSwapchainCreateInfoKHR
   }
   s->preAA = (s->edgeAA >= 1) ? 1 : 0;
 
-  /* Create virtual render images decoupled from FG's real swapchain (-9.9..17.6 MiB VRAM!),
-   * matching origCI->minImageCount exactly for strict engines (id Tech 6, DOOM, Hades, UE4).
+  /* Create virtual render images decoupled from FG's 8-image real swapchain (-9.9..17.6 MiB VRAM!).
    * Only MUTABLE_FORMAT when sRGB; pass VkImageFormatListCreateInfo so Turnip keeps ~2.2x UBWC! */
   uint32_t nReal = (uint32_t)s->realImgs.size();
-  uint32_t wantVirt = std::max<uint32_t>(1u, origCI->minImageCount);
+  uint32_t capVirt = s->fgEnvPresent ? 4u : 3u;
+  uint32_t wantVirt = std::max<uint32_t>(origCI->minImageCount, capVirt);
   uint32_t nVirt = std::min<uint32_t>(nReal, wantVirt);
   if (nVirt == 0) nVirt = nReal;
   s->virtToReal.assign(nVirt, 0u);
   s->virtBusy.assign(nVirt, false);
-  s->virtPackSlot.assign(nVirt, -1);
-  s->virtUnpackSlot.assign(nVirt, -1);
-  s->virtPackGen.assign(nVirt, 0ULL);
-  s->virtUnpackGen.assign(nVirt, 0ULL);
-  for (int i = 0; i < 2; i++) {
-    s->packSubmitGen[i].store(0ULL, std::memory_order_relaxed);
-    s->packDoneGen[i].store(0ULL, std::memory_order_relaxed);
-    s->unpackSubmitGen[i].store(0ULL, std::memory_order_relaxed);
-    s->unpackDoneGen[i].store(0ULL, std::memory_order_relaxed);
-  }
   s->virtCursor = 0u;
   s->dbgLog = (getenv("VELA_NPUSR_DEBUG") && atoi(getenv("VELA_NPUSR_DEBUG")) != 0);
   VkFormat sampFmt = toUnorm(s->fmt);
@@ -3724,1032 +3266,38 @@ static bool initSwapNpu(DevData* d, SwapState* s, const VkSwapchainCreateInfoKHR
       }
     }
   }
-
-  VkCommandPoolCreateInfo cpci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, nullptr, VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT, d->qf};
-  d->createCmdPool(d->dev, &cpci, nullptr, &s->cmdPool);
-  VkCommandBufferAllocateInfo cbai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, nullptr, s->cmdPool, VK_COMMAND_BUFFER_LEVEL_PRIMARY, 4};
-  VkCommandBuffer cbs[4]; d->allocCb(d->dev, &cbai, cbs);
-  for (int i = 0; i < 4; i++) d->initCbLoaderData(cbs[i]);
-  s->cbPack[0] = cbs[0]; s->cbPack[1] = cbs[1]; s->cbUnpack[0] = cbs[2]; s->cbUnpack[1] = cbs[3];
-
-  VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, nullptr, 0};
-  VkSemaphoreCreateInfo smci{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO, nullptr, 0};
-  for (int p = 0; p < 2; p++) {
-    d->createFence(d->dev, &fci, nullptr, &s->fencePack[p]);
-    d->createFence(d->dev, &fci, nullptr, &s->fenceUnpack[p]);
-    d->createSem(d->dev, &smci, nullptr, &s->semPackDone[p]);
-    s->packInFlight[p] = false;
-    s->unpackInFlight[p] = false;
-  }
-  s->semDone.resize(nReal, VK_NULL_HANDLE);
-  s->imgLastParity.assign(nReal, -1);
-  for (uint32_t i = 0; i < nReal; i++) {
-    d->createSem(d->dev, &smci, nullptr, &s->semDone[i]);
-  }
-
-  s->asyncSr = !(getenv("VELA_NPUSR_ASYNC") && atoi(getenv("VELA_NPUSR_ASYNC")) == 0);
-  s->rcasExplicit = false;
-  s->rcas = (s->edgeAA >= 2) ? 0 : 2;
-  if (const char* re = getenv("VELA_NPUSR_RCAS"); re && re[0]) {
-    int lv = parseLegacyRcasLevel(re);
-    if (lv >= 0) { s->rcas = lv; s->rcasExplicit = true; }
-  }
-  if (const char* se = getenv("VELA_NPUSR_SHARP"); se && se[0]) {
-    int lv = parseSharpLevel(se);
-    if (lv >= 0) { s->rcas = lv; s->rcasExplicit = true; }
-  }
-  if (liveSharp >= 0) { s->rcas = liveSharp; s->rcasExplicit = true; }
-  if (!initEnhanceResources(d, s)) {
-    LOGF("Enhance resolve pipeline init failed -> passthrough");
-    return false;
-  }
-  if (!initExtraWave3Resources(d, s)) {
-    LOGF("Wave3 scRGB/compare pipeline init failed -> passthrough");
-    return false;
-  }
-  if (s->hasNpuPipe && s->edgeAA >= 2 && !initPostAaResources(d, s)) {
-    LOGF("Post-AA init failed -> falling back to Pre-AA only");
-    s->edgeAA = 1;
-  }
-  if (s->temporalEnabled) {
-    if (!initTemporalResources(d, s)) {
-      LOGF("T-NPUSR: init failed -> continuing in spatial-only mode");
-      s->temporalEnabled = false;
-    }
-  }
-  saveDevPipeCache(d);
-  if (s->asyncSr && s->hasNpuPipe) s->srWorker = std::thread(srWorkerLoop, d, s);
-  s->active = true;
-  if (s->cw) {
-    s->cw->srSwapchainHandle.store((uint64_t)(uintptr_t)s->sc, std::memory_order_release);
-    s->cw->srPresent.store(1u, std::memory_order_release);
-    s->cw->srActiveNow.store(s->srEnabled ? 1u : 0u, std::memory_order_release);
-    s->cw->srUsingNpu.store((s->srEnabled && s->hasNpuPipe && !(is900Pair && s->fgActive)) ? 1u : 0u, std::memory_order_release);
-    s->cw->srTemporalOn.store((s->temporalEnabled && s->temporalInited) ? 1u : 0u, std::memory_order_release);
-    s->cw->srInW.store(s->inW, std::memory_order_release);
-    s->cw->srInH.store(s->inH, std::memory_order_release);
-    s->cw->srOutW.store(s->outW, std::memory_order_release);
-    s->cw->srOutH.store(s->outH, std::memory_order_release);
-  }
-  if (!s->statusPath.empty()) {
-    uint32_t stW, stH; bool stOv;
-    effectiveStatusIn(s, stW, stH, stOv);
-    const char* md = !s->srEnabled ? "off" : s->srModel.c_str();
-    writeSrStatus(s->statusPath, s->srEnabled ? "active" : "bypass", md, stW, stH, s->outW, s->outH, 0.0, sockName, stOv, s->streamDeblock);
-    s->lastStatusWrite = now_ms();
-  }
-  LOGF("ACTIVE! Virtual %ux%u -> NPU(%ux%u->%ux%u) @%s (model=%s ovInH=%u sameExt=%d s2d4=%d d2s2=%d d2s3=%d edgeAA=%d preAA=%d postAA=%d rcas=%d hdrPq=%d temporal=%d flow=%s async=%d pp2=%d dir=%d copy=%d swapRB=%d rect=%d,%d..%d,%d) -> Real Swapchain %ux%u (%u real / %u virt images, zero-copy dma-buf)",
-       s->inW, s->inH, s->netInW, s->netInH, s->netOutW, s->netOutH, sockName.c_str(), s->srModel.c_str(),
-       s->overrideInH, (int)s->sameExtentOverride,
-       (int)s->isS2d4, (int)s->isD2s2, (int)s->isD2s3, s->edgeAA, s->temporalEnabled ? 0 : s->preAA, (int)(!s->temporalEnabled && s->edgeAA >= 2 && s->postAaInited), s->rcas,
-       (int)s->isHdr10Pq, (int)s->temporalEnabled, flowModeName(s->flowMode), (int)s->asyncSr, (int)s->hasPp2,
-       (int)s->canDirectUnpack, (int)s->canCopyOut, s->swapRB,
-       s->dstRect.x0, s->dstRect.y0, s->dstRect.x1, s->dstRect.y1, s->outW, s->outH, nReal, nVirt);
-  return true;
 }
 
 /* ---- Intercepted Vulkan Entrypoints ---- */
 
-static void spoofSurfCaps(VkSurfaceCapabilitiesKHR* caps) {
-  if (getenv("VELA_NPUSR_NO_SPOOF") && atoi(getenv("VELA_NPUSR_NO_SPOOF")) != 0) return;
-  std::string livePath;
-  bool implicitStandby = false;
-  if (!resolveSrLiveContext(livePath, implicitStandby)) return;
-  std::string rawSr, resSpec;
-  if (!livePath.empty()) {
-    LiveCfg lc = readLiveCfg(livePath);
-    rawSr = lc.sr;
-    resSpec = lc.res;
-    std::string nm = normalizeSrModel(lc.sr);
-    if (nm == "off" || (implicitStandby && nm.empty())) return;
-    if (implicitStandby && (resSpec.empty() || resSpec == "game")) return;
-  } else if (implicitStandby) {
-    return;
-  }
-  uint32_t wantW = 0, wantH = 0;
-  if (resolveRenderRes(resSpec, caps->currentExtent.width, caps->currentExtent.height, rawSr, wantW, wantH)) {
-    caps->currentExtent.width  = wantW;
-    caps->currentExtent.height = wantH;
-    if (caps->minImageExtent.width  > wantW) caps->minImageExtent.width  = wantW;
-    if (caps->minImageExtent.height > wantH) caps->minImageExtent.height = wantH;
-    if (caps->maxImageExtent.width  > wantW) caps->maxImageExtent.width  = wantW;
-    if (caps->maxImageExtent.height > wantH) caps->maxImageExtent.height = wantH;
-  }
-}
+//TODO: Deploy vkroots here
+//yet another thing ripped out of queue present
+  /* Live OFF bypass: fast GPU bilinear blit vImg -> rImg for instant zero-restart A/B comparison */
+  if (!s->srEnabled) {
+    int p = s->parity;
+    s->parity = p ^ 1;
+    submitFallbackBlit(p, true);
 
-static VKAPI_ATTR VkResult VKAPI_CALL vl_GetPhysSurfCaps(VkPhysicalDevice pdev, VkSurfaceKHR surf, VkSurfaceCapabilitiesKHR* caps) {
-  InstData* id = nullptr;
-  { std::lock_guard<std::mutex> lk(gMu); id = gInst[dispKey(pdev)]; }
-  VkResult r = id->getSurfCaps(pdev, surf, caps);
-  if (r == VK_SUCCESS) spoofSurfCaps(caps);
-  return r;
-}
-
-static VKAPI_ATTR VkResult VKAPI_CALL vl_GetPhysSurfCaps2(VkPhysicalDevice pdev, const VkPhysicalDeviceSurfaceInfo2KHR* info, VkSurfaceCapabilities2KHR* caps2) {
-  InstData* id = nullptr;
-  { std::lock_guard<std::mutex> lk(gMu); id = gInst[dispKey(pdev)]; }
-  if (!id || !id->getSurfCaps2) return VK_ERROR_EXTENSION_NOT_PRESENT;
-  VkResult r = id->getSurfCaps2(pdev, info, caps2);
-  if (r == VK_SUCCESS && caps2) spoofSurfCaps(&caps2->surfaceCapabilities);
-  return r;
-}
-
-static VKAPI_ATTR VkResult VKAPI_CALL vl_CreateSwapchain(VkDevice dev, const VkSwapchainCreateInfoKHR* pCI, const VkAllocationCallbacks* pA, VkSwapchainKHR* pSC) {
-  DevData* d = nullptr;
-  std::shared_ptr<SwapState> oldSwapToTeardown;
-  {
-    std::lock_guard<std::mutex> lk(gMu);
-    d = gDev[dispKey(dev)];
-    if (pCI && pCI->oldSwapchain != VK_NULL_HANDLE) {
-      auto oit = gSwap.find(pCI->oldSwapchain);
-      if (oit != gSwap.end()) {
-        oldSwapToTeardown = oit->second;
-        gSwap.erase(oit);
-      }
-      gPassSwap.erase(pCI->oldSwapchain);
+    VkPresentInfoKHR pi = *pPI;
+    uint32_t realPresentIdx = idx;
+    pi.pImageIndices = &realPresentIdx;
+    pi.waitSemaphoreCount = 1;
+    pi.pWaitSemaphores = &s->semDone[idx];
+    if (!s->statusPath.empty() && !s->wroteBypassStatus) {
+      s->wroteBypassStatus = true;
+      s->lastStatusWrite = now_ms();
+      writeSrStatus(s->statusPath, "bypass", "off", s->inW, s->inH, s->outW, s->outH, 0.0, s->activeSock, false, s->streamDeblock);
     }
-  }
-  /* Teardown oldSwapchain resources BEFORE creating new swapchain / initSwapNpu (-40..70 MiB resize spike & 0 daemon slot collision!) */
-  if (oldSwapToTeardown && d) {
-    teardownSwapState(d, oldSwapToTeardown.get());
-    oldSwapToTeardown.reset();
-  }
-
-  std::string livePath;
-  bool implicitStandby = false;
-  if (!resolveSrLiveContext(livePath, implicitStandby)) {
-    return d->createSwapchain(dev, pCI, pA, pSC);
-  }
-  LiveCfg initLc{};
-  uint64_t initLiveStamp = 0;
-  if (!livePath.empty()) {
-    struct stat stInit{};
-    if (stat(livePath.c_str(), &stInit) == 0) {
-      initLiveStamp = ((uint64_t)stInit.st_mtim.tv_sec * 1000000000ULL + (uint64_t)stInit.st_mtim.tv_nsec) ^ ((uint64_t)stInit.st_size << 1);
-    }
-    initLc = readLiveCfg(livePath);
-  }
-  bool standbyOff = false;
-  if (!livePath.empty()) {
-    std::string nm = normalizeSrModel(initLc.sr);
-    if (nm == "off" || (implicitStandby && nm.empty())) standbyOff = true;
-  }
-  uint32_t overrideInH = 0;
-  if (!standbyOff) {
-    if (const char* ire = getenv("VELA_NPUSR_IN_RES"); ire && ire[0]) {
-      overrideInH = parseInResHeight(ire);
-    }
-    bool ovSpec = false;
-    uint32_t liveOvH = parseInResHeight(initLc.inRes, &ovSpec);
-    if (ovSpec) overrideInH = liveOvH;
-  }
-
-  VkSwapchainCreateInfoKHR modCI = *pCI;
-  bool wantUpscale = false;
-  uint32_t inW = pCI->imageExtent.width, inH = pCI->imageExtent.height;
-  /* Allow exact 640x360 to route through shipped cunny_m2x_360_d2s2 (->720p) + swapchain blit (+1.62/+1.66 dB!) */
-  bool allow360 = (inW == 640 && inH == 360);
-  if ((inW < 640 || inH < 400) && !allow360) {
-    /* Pure zero-overhead passthrough for tiny splash/launcher/helper windows (< 640x400) */
-    return d->createSwapchain(dev, pCI, pA, pSC);
-  }
-  uint32_t outW = inW, outH = inH;
-  bool want15x = getenv("VELA_NPUSR_15X") && atoi(getenv("VELA_NPUSR_15X")) != 0;
-  uint32_t surfW = 0, surfH = 0, maxW = 0, maxH = 0;
-  VkImageUsageFlags surfUsage = 0;
-  if (d->id->getSurfCaps) {
-    VkSurfaceCapabilitiesKHR caps{};
-    if (d->id->getSurfCaps(d->pdev, pCI->surface, &caps) == VK_SUCCESS) {
-      surfW = caps.currentExtent.width; surfH = caps.currentExtent.height;
-      maxW = caps.maxImageExtent.width; maxH = caps.maxImageExtent.height;
-      surfUsage = caps.supportedUsageFlags;
-    }
-  }
-  bool isGamescope = (getenv("ENABLE_GAMESCOPE_WSI") && atoi(getenv("ENABLE_GAMESCOPE_WSI")) != 0) ||
-                     (getenv("GAMESCOPE_WAYLAND_DISPLAY") != nullptr);
-  uint32_t dispW = 0, dispH = 0;
-  detectDisplayRes(dispW, dispH);
-  auto surfFits = [&](uint32_t w, uint32_t h) {
-    if (surfW == 0 || surfW == 0xFFFFFFFFu) return true;
-    if (surfW >= w && surfH >= h) return true;
-    /* Gamescope resizes the XWayland client window to match the game's chosen resolution
-     * (e.g. surf=960x540 or 1280x720) even on a 1080p display, while gamescope-wsi allows
-     * presenting a larger swapchain up to maxImageExtent (1920x1080). Try creating outW x outH;
-     * if the surface rejects it, line below cleanly falls back to pCI. */
-    if (isGamescope && (maxW == 0 || (maxW >= w && maxH >= h))) return true;
-    return false;
-  };
-  bool isHdr10Pq = (pCI->imageColorSpace == VK_COLOR_SPACE_HDR10_ST2084_EXT);
-  bool hdrBypassEnv = (getenv("VELA_NPUSR_HDR_BYPASS") && atoi(getenv("VELA_NPUSR_HDR_BYPASS")) != 0);
-  bool isScRgb = !hdrBypassEnv && (pCI->imageFormat == VK_FORMAT_R16G16B16A16_SFLOAT);
-  bool isHdrFloat = (isScRgb ? false : (pCI->imageFormat == VK_FORMAT_R16G16B16A16_SFLOAT)) ||
-                     pCI->imageFormat == VK_FORMAT_R16G16B16A16_UNORM ||
-                     pCI->imageFormat == VK_FORMAT_R32G32B32A32_SFLOAT ||
-                     pCI->imageFormat == VK_FORMAT_B10G11R11_UFLOAT_PACK32 ||
-                     (!isScRgb && pCI->imageColorSpace == VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT) ||
-                     (hdrBypassEnv && isHdr10Pq);
-  bool is10BitSwap = (pCI->imageFormat == VK_FORMAT_A2B10G10R10_UNORM_PACK32 ||
-                      pCI->imageFormat == VK_FORMAT_A2R10G10B10_UNORM_PACK32);
-  bool fmtBlitOk = !is10BitSwap || hasFormatFeature(d, pCI->imageFormat, VK_FORMAT_FEATURE_BLIT_DST_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT);
-  if (!standbyOff) {
-    LOGF("vkCreateSwapchainKHR req %ux%u fmt=%d cs=%d usage=0x%x minImg=%u (15x=%d hdrPq=%d scRgb=%d surf=%ux%u max=%ux%u disp=%ux%u gs=%d)",
-         inW, inH, (int)pCI->imageFormat, (int)pCI->imageColorSpace, (unsigned)pCI->imageUsage,
-         (unsigned)pCI->minImageCount,
-         (int)want15x, (int)isHdr10Pq, (int)isScRgb, surfW, surfH, maxW, maxH, dispW, dispH, (int)isGamescope);
-    if (isHdrFloat) {
-      logHdrFloatBypass(pCI->imageFormat, pCI->imageColorSpace, inW, inH);
-    } else if (!fmtBlitOk) {
-      LOGF("10-bit swapchain fmt=%d lacks BLIT_DST/SAMPLED feature -> lossless passthrough", (int)pCI->imageFormat);
-    }
-  } else if (!implicitStandby) {
-    LOGF("vkCreateSwapchainKHR %ux%u: live file sr=off -> zero-copy standby passthrough (no NPU connection)", inW, inH);
-  }
-  bool isValidInput = false;
-  bool canUpscaleRes = false;
-  bool useInResOverride = false;
-  bool npuInitFailed = false;
-  uint32_t targetOutW = inW, targetOutH = inH;
-  uint32_t forceOutW = 0, forceOutH = 0;
-  std::string outSpec;
-  if (const char* oe = getenv("VELA_NPUSR_OUT"); oe && oe[0]) outSpec = oe;
-  if (outSpec.empty() && !initLc.outRes.empty()) {
-    outSpec = initLc.outRes;
-  }
-  if (!outSpec.empty()) {
-    unsigned pw = 0, ph = 0;
-    if (sscanf(outSpec.c_str(), "%ux%u", &pw, &ph) == 2 || sscanf(outSpec.c_str(), "%uX%u", &pw, &ph) == 2) {
-      forceOutW = pw; forceOutH = ph;
-    }
-  }
-  bool dimsOk = ((inW <= 2560 && inH <= 1200) || (overrideInH > 0 && inW <= 3840 && inH <= 2160) ||
-                 (inW >= 1280 && inH >= 720 && inW <= 3840 && inH <= 2160));
-  std::string initSrNorm = normalizeSrModel(initLc.sr);
-  if (initSrNorm.empty()) {
-    if (const char* me = getenv("VELA_NPUSR_MODEL"); me && me[0]) initSrNorm = normalizeSrModel(me);
-  }
-  bool wantEnhanceModel = (initSrNorm == "enhance");
-  bool canEnhanceNative = false;
-  if (!isHdrFloat && fmtBlitOk && inW >= 640 && inH >= 360 && dimsOk) {
-    bool is1440Disp = ((surfW != 0xFFFFFFFFu && surfW >= 2560 && surfH >= 1440) ||
-                       (maxW == 2560 && maxH >= 1440 && maxH <= 1600) ||
-                       (dispW >= 2560 && dispH >= 1440));
-    bool is1600Disp = ((surfW != 0xFFFFFFFFu && surfW >= 2560 && surfH >= 1600) ||
-                       (maxW == 2560 && maxH == 1600) ||
-                       (dispW >= 2560 && dispH >= 1600));
-    bool is1200Disp = ((surfH != 0xFFFFFFFFu && surfH >= 1200) || maxH == 1200 || dispH >= 1200);
-    bool is800Disp  = ((surfW == 1280 && surfH == 800) || (maxW == 1280 && maxH == 800) || (dispW == 1280 && dispH == 800));
-    bool isUltrawideDisp = (dispW > 0 && dispH > 0 && dispW * 10u > dispH * 19u && dispW > inW && dispH > inH);
-    bool is4x3Disp = (dispW > 0 && dispH > 0 && dispW * 10u <= dispH * 14u && dispW > inW && dispH > inH);
-    /* Accept ANY render resolution smaller than the real display surface (including 16:10, 4:3 Nova, & ultrawide!) */
-    if (forceOutW > inW && forceOutH > inH && surfFits(forceOutW, forceOutH)) {
-      targetOutW = forceOutW; targetOutH = forceOutH;
-    } else if (surfW != 0 && surfW != 0xFFFFFFFFu && surfW > inW && surfH > inH) {
-      targetOutW = surfW; targetOutH = surfH;
-    } else if ((isUltrawideDisp || is4x3Disp) && dispW <= 3840 && dispH <= 2160 && surfFits(dispW, dispH)) {
-      targetOutW = dispW; targetOutH = dispH;
-    } else if (dispW > 2560 && dispH > 1600 && dispW <= 3840 && dispH <= 2160 && dispW > inW && dispH > inH && surfFits(dispW, dispH)) {
-      targetOutW = dispW; targetOutH = dispH;
-    } else if (isGamescope) {
-      if (inW == 640 && inH == 400 && is800Disp && surfFits(1280, 800)) {
-        targetOutW = 1280; targetOutH = 800;
-      } else if (inW <= 640 && inH <= 400 && surfFits(1280, 720) && !surfFits(1920, 1080)) {
-        targetOutW = 1280; targetOutH = 720;
-      } else if (maxW == 2560 && maxH >= 1440 && maxH <= 1600 && inW < maxW && inH < maxH) {
-        targetOutW = maxW; targetOutH = maxH;
-      } else if (inW == 1280 && inH == 800 && surfFits(2560, 1600) && is1600Disp) {
-        targetOutW = 2560; targetOutH = 1600;
-      } else if (inW >= 1500 && inH >= 840 && surfFits(2560, 1440) && is1440Disp) {
-        targetOutW = 2560; targetOutH = 1440;
-      } else if (inW == 1280 && inH == 720 && surfFits(2560, 1440) && is1440Disp) {
-        targetOutW = 2560; targetOutH = 1440;
-      } else if (maxW == 1920 && maxH == 1200 && inW < 1920 && inH < 1200) {
-        targetOutW = 1920; targetOutH = 1200;
-      } else if (((inW == 960 && inH == 600) || (inW == 1280 && inH == 800)) && surfFits(1920, 1200) && is1200Disp) {
-        targetOutW = 1920; targetOutH = 1200;
-      } else if (surfFits(1920, 1080) && inW < 1920 && inH < 1080) {
-        targetOutW = 1920; targetOutH = 1080;
-      } else if (surfFits(1280, 800) && inW < 1280 && inH < 800 && is800Disp) {
-        targetOutW = 1280; targetOutH = 800;
-      } else if (surfFits(1280, 720) && inW < 1280 && inH < 720) {
-        targetOutW = 1280; targetOutH = 720;
-      }
-    } else if ((inW == 960 && inH == 540) || (inW == 960 && inH == 600) || (inW == 640 && inH == 360) ||
-               (inW == 640 && inH == 400) || (inW == 1280 && inH == 800)) {
-      if (inW == 1280 && inH == 800 && !is1600Disp && surfFits(1920, 1200)) {
-        targetOutW = 1920; targetOutH = 1200;
-      } else {
-        targetOutW = inW * 2; targetOutH = inH * 2;
-      }
-    } else if (inW >= 1500 && inH >= 840 && surfFits(2560, 1440) && is1440Disp) {
-      targetOutW = 2560; targetOutH = 1440;
-    } else if (inW < 1920 && inH < 1200 && surfFits(1920, 1200) && is1200Disp) {
-      targetOutW = 1920; targetOutH = 1200;
-    } else if (inW < 1920 && inH < 1080 && surfFits(1920, 1080)) {
-      targetOutW = 1920; targetOutH = 1080;
-    } else if (inW < 1280 && inH < 800 && surfFits(1280, 800) && is800Disp) {
-      targetOutW = 1280; targetOutH = 800;
-    }
-    bool is900Pair = is900To1080Dims(inW, inH, targetOutW, targetOutH, overrideInH);
-    if (targetOutW > inW && targetOutH > inH) {
-      isValidInput = true;
-      if (surfFits(targetOutW, targetOutH)) {
-        canUpscaleRes = true;
-        if (!standbyOff) {
-          if (!is900Pair && !wantEnhanceModel && !isNpuDaemonListening()) {
-            logNpuDaemonDown();
-            npuInitFailed = true;
-          } else {
-            outW = targetOutW; outH = targetOutH;
-            modCI.imageExtent = {outW, outH};
-            modCI.imageUsage |= VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-            wantUpscale = true;
-          }
-        }
-      } else if (!standbyOff) {
-        LOGF("Surface cap prevents %ux%u -> %ux%u (surf=%ux%u max=%ux%u gs=%d)",
-             inW, inH, targetOutW, targetOutH, surfW, surfH, maxW, maxH, (int)isGamescope);
-      }
-    } else if (sameExtentOverrideAllowed(inW, inH, overrideInH)) {
-      isValidInput = true;
-      canUpscaleRes = true;
-      targetOutW = inW;
-      targetOutH = inH;
-      if (!standbyOff) {
-        if (!wantEnhanceModel && !isNpuDaemonListening()) {
-          logNpuDaemonDown();
-          npuInitFailed = true;
-        } else {
-          outW = inW; outH = inH;
-          modCI.imageExtent = {outW, outH};
-          modCI.imageUsage |= VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-          wantUpscale = true;
-          useInResOverride = true;
-        }
-      }
-    } else if (overrideInH == 0 && inW >= 1280u && inH >= 720u &&
-               (targetOutW == inW || targetOutW == 0u) && (targetOutH == inH || targetOutH == 0u)) {
-      canEnhanceNative = true;
-      targetOutW = inW;
-      targetOutH = inH;
-      if (!standbyOff && wantEnhanceModel) {
-        outW = inW; outH = inH;
-        modCI.imageExtent = {outW, outH};
-        modCI.imageUsage |= VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-        wantUpscale = true;
-      }
-    }
-  }
-
-  /* Single-active-SR-swapchain-per-device guard: takeover replaced/same-surface/larger swapchains; only bypass strictly smaller secondary aux swapchains */
-  if (wantUpscale) {
-    bool anotherActive = false;
-    std::vector<std::shared_ptr<SwapState>> replacedSwaps;
-    uint64_t newArea = (uint64_t)inW * (uint64_t)inH;
-    {
-      std::lock_guard<std::mutex> lk(gMu);
-      for (auto it = gSwap.begin(); it != gSwap.end(); ) {
-        auto& st = it->second;
-        if (st && st->ownerDev == d && st->active) {
-          uint64_t exArea = (uint64_t)st->inW * (uint64_t)st->inH;
-          if (st->surface == pCI->surface || newArea >= exArea) {
-            replacedSwaps.push_back(st);
-            it = gSwap.erase(it);
-            continue;
-          } else {
-            anotherActive = true;
-          }
-        }
-        ++it;
-      }
-    }
-    for (auto& st : replacedSwaps) {
-      LOGF("Single-active-SR takeover: tore down replaced %ux%u swapchain for %ux%u (sameSurf=%d)",
-           st->inW, st->inH, inW, inH, (int)(st->surface == pCI->surface));
-      teardownSwapState(d, st.get());
-    }
-    if (anotherActive) {
-      LOGF("Single-active-SR guard: another SR swapchain is active on this device -> passthrough %ux%u", inW, inH);
-      wantUpscale = false;
-      modCI = *pCI;
-    }
-  }
-
-  bool addedStorage = false, addedMutable = false;
-  bool hasAppFmtList = false;
-  VkFormat unormFmt = toUnorm(pCI->imageFormat);
-  bool appFmtListHasUnorm = false;
-  bool appFmtListAllStorage = true;
-  for (const auto* n = (const VkBaseInStructure*)pCI->pNext; n; n = n->pNext) {
-    if (n->sType == VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO) {
-      hasAppFmtList = true;
-      const auto* fl = (const VkImageFormatListCreateInfo*)n;
-      for (uint32_t fi = 0; fi < fl->viewFormatCount; fi++) {
-        if (fl->pViewFormats[fi] == unormFmt) appFmtListHasUnorm = true;
-        if (!hasFormatFeature(d, fl->pViewFormats[fi], VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT)) {
-          appFmtListAllStorage = false;
-        }
-      }
-      break;
-    }
-  }
-  bool fmtListHasUnorm = !hasAppFmtList || appFmtListHasUnorm;
-  VkFormat viewFmts[2] = { pCI->imageFormat, unormFmt };
-  VkImageFormatListCreateInfo fmtList{VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO, modCI.pNext, 2, viewFmts};
-  if (wantUpscale && d->hasWriteWithoutFmt && (surfUsage & VK_IMAGE_USAGE_STORAGE_BIT)) {
-    bool isDirectNativeFmt = (pCI->imageFormat == VK_FORMAT_B8G8R8A8_UNORM ||
-                              pCI->imageFormat == VK_FORMAT_R8G8B8A8_UNORM ||
-                              pCI->imageFormat == VK_FORMAT_A2B10G10R10_UNORM_PACK32 ||
-                              pCI->imageFormat == VK_FORMAT_R16G16B16A16_SFLOAT);
-    bool isSrgbFmt = (pCI->imageFormat == VK_FORMAT_B8G8R8A8_SRGB ||
-                      pCI->imageFormat == VK_FORMAT_R8G8B8A8_SRGB);
-    if (isDirectNativeFmt && hasFormatFeature(d, pCI->imageFormat, VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) &&
-        (!hasAppFmtList || appFmtListAllStorage)) {
-      /* Direct BGRA8 / RGBA8 / A2B10G10R10 storage write: skip when app format list includes non-storage sRGB views! */
-      modCI.imageUsage |= VK_IMAGE_USAGE_STORAGE_BIT;
-      addedStorage = true;
-      fmtListHasUnorm = true;
-    } else if (isSrgbFmt && hasFormatFeature(d, unormFmt, VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT)) {
-      if ((pCI->flags & VK_SWAPCHAIN_CREATE_MUTABLE_FORMAT_BIT_KHR) && fmtListHasUnorm) {
-        modCI.imageUsage |= VK_IMAGE_USAGE_STORAGE_BIT;
-        if (!hasAppFmtList && d->hasSwapMutableFmt) modCI.pNext = &fmtList;
-        addedStorage = true;
-      } else if (d->hasSwapMutableFmt && !hasAppFmtList && !(pCI->flags & VK_SWAPCHAIN_CREATE_MUTABLE_FORMAT_BIT_KHR)) {
-        modCI.imageUsage |= VK_IMAGE_USAGE_STORAGE_BIT;
-        modCI.flags |= VK_SWAPCHAIN_CREATE_MUTABLE_FORMAT_BIT_KHR;
-        modCI.pNext = &fmtList;
-        addedStorage = true;
-        addedMutable = true;
-        fmtListHasUnorm = true;
-      }
-    }
-  }
-
-  struct SrCreatingVirtGuard {
-    VelaClockworkShm* cw = nullptr;
-    void release() {
-      if (cw) {
-        cw->srCreatingVirtSwap.fetch_sub(1u, std::memory_order_acq_rel);
-        cwDetach(cw);
-        cw = nullptr;
-      }
-    }
-    ~SrCreatingVirtGuard() { release(); }
-  } virtCreateGuard;
-  if (wantUpscale) {
-    if (VelaClockworkShm* cw = cwAttachOrCreate()) {
-      cw->srCreatingVirtSwap.fetch_add(1u, std::memory_order_acq_rel);
-      virtCreateGuard.cw = cw;
-    }
-  }
-  VkResult r = d->createSwapchain(dev, &modCI, pA, pSC);
-  if (r != VK_SUCCESS && wantUpscale && (addedStorage || addedMutable)) {
-    addedStorage = false;
-    modCI.imageUsage &= ~VK_IMAGE_USAGE_STORAGE_BIT;
-    if (addedMutable) {
-      modCI.flags &= ~VK_SWAPCHAIN_CREATE_MUTABLE_FORMAT_BIT_KHR;
-      addedMutable = false;
-    }
-    modCI.pNext = pCI->pNext;
-    r = d->createSwapchain(dev, &modCI, pA, pSC);
-  }
-  virtCreateGuard.release();
-  if (r != VK_SUCCESS && wantUpscale) {
-    /* Fallback to original createInfo if surface rejected 2x extent */
-    LOGF("createSwapchain %ux%u rejected (rc=%d) -> fallback to %ux%u", outW, outH, (int)r, inW, inH);
-    wantUpscale = false;
-    r = d->createSwapchain(dev, pCI, pA, pSC);
-  }
-  if (r == VK_SUCCESS && wantUpscale) {
-    auto s = std::make_shared<SwapState>();
-    s->ownerDev = d;
-    s->sc = *pSC; s->surface = pCI->surface; s->isGamescopeUpscaled = isGamescope;
-    s->fmt = pCI->imageFormat; s->colorSpace = pCI->imageColorSpace; s->isHdr10Pq = isHdr10Pq; s->isScRgb = isScRgb;
-    s->inW = inW; s->inH = inH; s->outW = outW; s->outH = outH;
-    s->overrideInH = (overrideInH > 0 && overrideInH < inH) ? overrideInH : 0;
-    s->sameExtentOverride = useInResOverride;
-    s->swapHasStorage = addedStorage || ((pCI->imageUsage & VK_IMAGE_USAGE_STORAGE_BIT) != 0);
-    s->swapHasMutable = addedMutable || ((pCI->flags & VK_SWAPCHAIN_CREATE_MUTABLE_FORMAT_BIT_KHR) != 0);
-    s->swapFmtListHasUnorm = fmtListHasUnorm;
-    uint32_t cnt = 0; d->getSwapchainImages(dev, *pSC, &cnt, nullptr);
-    s->realImgs.resize(cnt); d->getSwapchainImages(dev, *pSC, &cnt, s->realImgs.data());
-    if (!initSwapNpu(d, s.get(), pCI)) {
-      bool liveOff = !s->srEnabled;
-      uint64_t offStamp = s->liveStamp;
-      teardownSwapState(d, s.get());
-      d->destroySwapchain(dev, *pSC, pA);
-      *pSC = VK_NULL_HANDLE;
-      VkSwapchainCreateInfoKHR fallbackCI = *pCI;
-      fallbackCI.oldSwapchain = VK_NULL_HANDLE;
-      r = d->createSwapchain(dev, &fallbackCI, pA, pSC);
-      if (liveOff) {
-        standbyOff = true;
-        if (useInResOverride) {
-          canUpscaleRes = false;
-          canEnhanceNative = (inW >= 1280u && inH >= 720u &&
-                              (targetOutW == inW || targetOutW == 0u) && (targetOutH == inH || targetOutH == 0u));
-        }
-        initLiveStamp = offStamp;
-      } else {
-        npuInitFailed = true;
-      }
-      wantUpscale = false;
-    } else {
-      std::lock_guard<std::mutex> lk(gMu);
-      gSwap[*pSC] = s;
-    }
-  }
-  if (r == VK_SUCCESS && (!wantUpscale || npuInitFailed) && inW >= 320 && inH >= 180) {
-    if (!livePath.empty()) {
-      auto ps = std::make_shared<PassSwap>();
-      ps->ownerDev = d;
-      ps->inW = inW; ps->inH = inH;
-      ps->targetOutW = targetOutW; ps->targetOutH = targetOutH;
-      ps->fmt = pCI->imageFormat;
-      ps->colorSpace = pCI->imageColorSpace;
-      ps->isHdrFloat = isHdrFloat;
-      ps->canUpscaleRes = canUpscaleRes && !npuInitFailed && !isHdrFloat;
-      ps->canOverrideRes = !isHdrFloat && fmtBlitOk && inW >= 640u && inW <= 3840u && inH >= 540u && inH <= 2160u;
-      ps->canEnhance = !isHdrFloat && fmtBlitOk && canEnhanceNative;
-      ps->lastTriedOvH = (overrideInH > 0 && npuInitFailed) ? overrideInH : 0u;
-      ps->implicitStandby = implicitStandby;
-      ps->livePath = livePath;
-      ps->liveStamp = initLiveStamp;
-      if (standbyOff) {
-        ps->state = "standby_off";
-        ps->outW = inW; ps->outH = inH;
-      } else if (isHdrFloat) {
-        ps->state = "hdr_bypass";
-        ps->outW = inW; ps->outH = inH;
-      } else if (npuInitFailed) {
-        ps->state = "npu_err";
-        ps->outW = inW; ps->outH = inH;
-      } else if (isValidInput) {
-        ps->state = "surf_cap";
-        ps->outW = (maxW > 0 && maxW < 16384) ? maxW : surfW;
-        ps->outH = (maxH > 0 && maxH < 16384) ? maxH : surfH;
-      } else {
-        ps->state = "idle_res";
-        ps->outW = inW; ps->outH = inH;
-      }
-      ps->statusPath = statusPathFromLive(livePath);
-      ps->lastStatusWrite = now_ms();
-      bool hasActive = false;
-      {
-        std::lock_guard<std::mutex> lk(gMu);
-        gPassSwap[*pSC] = ps;
-        hasActive = !gSwap.empty();
-      }
-      if (!hasActive && ps->state != "standby_off") {
-        writeSrStatus(ps->statusPath, ps->state.c_str(), "off", ps->inW, ps->inH, ps->outW, ps->outH, 0.0, "");
-      } else if (!hasActive && !implicitStandby && ps->state == "standby_off" && !ps->statusPath.empty()) {
-        unlink(ps->statusPath.c_str());
-      }
-    }
-  }
-  return r;
-}
-
-static VKAPI_ATTR void VKAPI_CALL vl_DestroySwapchain(VkDevice dev, VkSwapchainKHR sc, const VkAllocationCallbacks* pA) {
-  DevData* d = nullptr; std::shared_ptr<SwapState> s; std::shared_ptr<PassSwap> ps; bool noMoreSwaps = false;
-  {
-    std::lock_guard<std::mutex> lk(gMu);
-    d = gDev[dispKey(dev)];
-    auto it = gSwap.find(sc);
-    if (it != gSwap.end()) { s = it->second; gSwap.erase(it); }
-    auto pit = gPassSwap.find(sc);
-    if (pit != gPassSwap.end()) { ps = pit->second; gPassSwap.erase(pit); }
-    noMoreSwaps = gSwap.empty() && gPassSwap.empty();
-  }
-  if (s) {
-    if (noMoreSwaps && !s->statusPath.empty()) unlink(s->statusPath.c_str());
-    teardownSwapState(d, s.get());
-  }
-  if (ps) {
-    if (ps->sentOod && d && d->devWaitIdle) {
-      d->devWaitIdle(d->dev);
-    }
-    if (noMoreSwaps && !ps->statusPath.empty()) unlink(ps->statusPath.c_str());
-  }
-  if (d && d->destroySwapchain) d->destroySwapchain(dev, sc, pA);
-}
-
-static VKAPI_ATTR VkResult VKAPI_CALL vl_GetSwapchainImages(VkDevice dev, VkSwapchainKHR sc, uint32_t* cnt, VkImage* imgs) {
-  DevData* d = nullptr; std::shared_ptr<SwapState> s;
-  { std::lock_guard<std::mutex> lk(gMu); d = gDev[dispKey(dev)]; auto it = gSwap.find(sc); if (it != gSwap.end()) s = it->second; }
-  if (s && s->active) {
-    std::lock_guard<std::mutex> opLk(s->opMu);
-    if (s->active) {
-      uint32_t n = (uint32_t)s->virtImgs.size();
-      if (!imgs) { *cnt = n; return VK_SUCCESS; }
-      uint32_t w = *cnt < n ? *cnt : n;
-      for (uint32_t i = 0; i < w; i++) imgs[i] = s->virtImgs[i];
-      *cnt = w;
-      return w < n ? VK_INCOMPLETE : VK_SUCCESS;
-    }
-  }
-  return d->getSwapchainImages(dev, sc, cnt, imgs);
-}
-
-static bool isExpectedSuboptimal(DevData* d, SwapState* s) {
-  if (!s || !s->surface || !d || !d->id || !d->id->getSurfCaps) return s && s->isGamescopeUpscaled;
-  double now = now_ms();
-  if (now - s->lastSuboptCheckMs < 200.0) return s->lastSuboptExpected;
-  s->lastSuboptCheckMs = now;
-  VkSurfaceCapabilitiesKHR caps{};
-  if (d->id->getSurfCaps(d->pdev, s->surface, &caps) != VK_SUCCESS) {
-    s->lastSuboptExpected = s->isGamescopeUpscaled;
-    return s->lastSuboptExpected;
-  }
-  uint32_t cw = caps.currentExtent.width, ch = caps.currentExtent.height;
-  bool sizeUnchanged = (cw == 0xFFFFFFFFu) ||
-                       (cw == s->outW && ch == s->outH) ||
-                       (s->isGamescopeUpscaled && cw == s->inW && ch == s->inH);
-  s->lastSuboptExpected = sizeUnchanged;
-  return sizeUnchanged;
-}
-
-static VkResult handleAcquireResult(DevData* d, SwapState* s, VkResult r, uint32_t* pIdx, const char* fnName) {
-  if (!s || !s->active || r == VK_SUCCESS) return r;
-  if (r == VK_SUBOPTIMAL_KHR) {
-    if (isExpectedSuboptimal(d, s)) {
-      if (!s->loggedSuboptimal) {
-        s->loggedSuboptimal = true;
-        LOGF("%s VK_SUBOPTIMAL_KHR (expected extent/transform match %ux%u->%ux%u; suppressing further per-frame logs)",
-             fnName, s->inW, s->inH, s->outW, s->outH);
-      }
-      return VK_SUCCESS;
-    }
-    if (!s->loggedSuboptimal) {
-      s->loggedSuboptimal = true;
-      LOGF("%s VK_SUBOPTIMAL_KHR (surface resized -> propagating to app)", fnName);
-    }
-    return VK_SUBOPTIMAL_KHR;
-  }
-  if (r < 0) {
-    double now = now_ms();
-    if (s->acqErrLogCount < 3 || (now - s->lastAcqErrLogMs) >= 5000.0) {
-      s->acqErrLogCount++;
-      s->lastAcqErrLogMs = now;
-      LOGF("%s error rc=%d (idx=%u)", fnName, (int)r, pIdx ? *pIdx : 999u);
-    }
-  }
-  return r;
-}
-
-static void mapAcquiredIndexToVirt(DevData* d, SwapState* s, VkResult r, uint32_t* pIdx) {
-  if (!s || !s->active || !pIdx) return;
-  if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) return;
-  int needPackSl = -1, needUnpSl = -1;
-  uint64_t needPackGen = 0ULL, needUnpGen = 0ULL;
-  uint32_t chosen = 0u;
-  uint32_t realIdx = *pIdx;
-  uint32_t nVirt = 0u;
-  {
-    std::lock_guard<std::mutex> alk(s->acqMu);
-    nVirt = (uint32_t)s->virtToReal.size();
-    if (nVirt == 0 || nVirt >= s->realImgs.size()) return;
-    chosen = s->virtCursor % nVirt;
-    bool foundIdle = false;
-    for (uint32_t k = 0; k < nVirt; k++) {
-      uint32_t cand = (s->virtCursor + k) % nVirt;
-      if (s->virtBusy[cand]) continue;
-      int ps = (cand < s->virtPackSlot.size()) ? s->virtPackSlot[cand] : -1;
-      uint64_t pg = (cand < s->virtPackGen.size()) ? s->virtPackGen[cand] : 0ULL;
-      int us = (cand < s->virtUnpackSlot.size()) ? s->virtUnpackSlot[cand] : -1;
-      uint64_t ug = (cand < s->virtUnpackGen.size()) ? s->virtUnpackGen[cand] : 0ULL;
-      bool pOk = (ps < 0 || ps >= 2 || s->packDoneGen[ps].load(std::memory_order_acquire) >= pg);
-      bool uOk = (us < 0 || us >= 2 || s->unpackDoneGen[us].load(std::memory_order_acquire) >= ug);
-      if (pOk && uOk) { chosen = cand; foundIdle = true; break; }
-    }
-    if (!foundIdle) {
-      for (uint32_t k = 0; k < nVirt; k++) {
-        uint32_t cand = (s->virtCursor + k) % nVirt;
-        if (!s->virtBusy[cand]) { chosen = cand; break; }
-      }
-    }
-    needPackSl = (chosen < s->virtPackSlot.size()) ? s->virtPackSlot[chosen] : -1;
-    needPackGen = (chosen < s->virtPackGen.size()) ? s->virtPackGen[chosen] : 0ULL;
-    needUnpSl = (chosen < s->virtUnpackSlot.size()) ? s->virtUnpackSlot[chosen] : -1;
-    needUnpGen = (chosen < s->virtUnpackGen.size()) ? s->virtUnpackGen[chosen] : 0ULL;
-    s->virtBusy[chosen] = true;
-    s->virtToReal[chosen] = realIdx;
-    s->virtCursor = (chosen + 1u) % nVirt;
-  }
-  bool waitPack = (needPackSl >= 0 && needPackSl < 2 &&
-                   s->packDoneGen[needPackSl].load(std::memory_order_acquire) < needPackGen);
-  bool waitUnp = (needUnpSl >= 0 && needUnpSl < 2 &&
-                  s->unpackDoneGen[needUnpSl].load(std::memory_order_acquire) < needUnpGen);
-  if ((waitPack || waitUnp) && d && d->waitFences) {
-    std::lock_guard<std::mutex> opLk(s->opMu);
-    if (s->active) {
-      if (waitPack && s->fencePack[needPackSl] != VK_NULL_HANDLE &&
-          s->packDoneGen[needPackSl].load(std::memory_order_acquire) < needPackGen) {
-        if (d->waitFences(d->dev, 1, &s->fencePack[needPackSl], VK_TRUE, 1000000000ULL) == VK_SUCCESS) {
-          advanceAtomicMax(s->packDoneGen[needPackSl], needPackGen);
-        }
-      }
-      if (waitUnp && s->fenceUnpack[needUnpSl] != VK_NULL_HANDLE &&
-          s->unpackDoneGen[needUnpSl].load(std::memory_order_acquire) < needUnpGen) {
-        if (d->waitFences(d->dev, 1, &s->fenceUnpack[needUnpSl], VK_TRUE, 1000000000ULL) == VK_SUCCESS) {
-          advanceAtomicMax(s->unpackDoneGen[needUnpSl], needUnpGen);
-        }
-      }
-    }
-  }
-  if (s->dbgLog && !s->loggedFrame0) {
-    LOGF("Frame0 acquire map: realIdx=%u -> virtIdx=%u (nVirt=%u nReal=%zu rc=%d)",
-         realIdx, chosen, nVirt, s->realImgs.size(), (int)r);
-  }
-  *pIdx = chosen;
-}
-
-struct VelaReleaseSwapchainImagesInfo {
-  VkStructureType sType;
-  const void* pNext;
-  VkSwapchainKHR swapchain;
-  uint32_t imageIndexCount;
-  const uint32_t* pImageIndices;
-};
-
-static VkResult vl_ReleaseSwapchainImagesImpl(VkDevice dev, const void* pReleaseInfoPtr, bool isKhr) {
-  DevData* d = nullptr;
-  std::shared_ptr<SwapState> s;
-  const auto* pInfo = (const VelaReleaseSwapchainImagesInfo*)pReleaseInfoPtr;
-  {
-    std::lock_guard<std::mutex> lk(gMu);
-    d = gDev[dispKey(dev)];
-    if (pInfo) {
-      auto it = gSwap.find(pInfo->swapchain);
-      if (it != gSwap.end()) s = it->second;
-    }
-  }
-  auto fn = (d ? (isKhr ? d->releaseSwapchainImagesKhr : d->releaseSwapchainImagesExt) : nullptr);
-  if (!fn) return VK_ERROR_EXTENSION_NOT_PRESENT;
-  if (!s || !s->active || !pInfo || pInfo->imageIndexCount == 0 || !pInfo->pImageIndices) {
-    return fn(dev, pReleaseInfoPtr);
-  }
-  if (s->virtImgs.size() >= s->realImgs.size()) {
-    return fn(dev, pReleaseInfoPtr);
-  }
-  std::vector<uint32_t> realIndices(pInfo->imageIndexCount);
-  {
-    std::lock_guard<std::mutex> alk(s->acqMu);
-    for (uint32_t i = 0; i < pInfo->imageIndexCount; i++) {
-      uint32_t vIdx = pInfo->pImageIndices[i];
-      if (vIdx < s->virtToReal.size()) {
-        realIndices[i] = s->virtToReal[vIdx];
-        s->virtBusy[vIdx] = false;
-      } else {
-        realIndices[i] = vIdx;
-      }
-      if (s->dbgLog && !s->loggedFrame0) {
-        LOGF("Frame0 release%s: virtIdx=%u -> realIdx=%u", isKhr ? "KHR" : "EXT", vIdx, realIndices[i]);
-      }
-    }
-  }
-  VelaReleaseSwapchainImagesInfo localInfo = *pInfo;
-  localInfo.pImageIndices = realIndices.data();
-  return fn(dev, &localInfo);
-}
-
-static VKAPI_ATTR VkResult VKAPI_CALL vl_ReleaseSwapchainImagesExt(VkDevice dev, const void* pReleaseInfo) {
-  return vl_ReleaseSwapchainImagesImpl(dev, pReleaseInfo, false);
-}
-
-static VKAPI_ATTR VkResult VKAPI_CALL vl_ReleaseSwapchainImagesKhr(VkDevice dev, const void* pReleaseInfo) {
-  return vl_ReleaseSwapchainImagesImpl(dev, pReleaseInfo, true);
-}
-
-static VKAPI_ATTR VkResult VKAPI_CALL vl_AcquireNextImage(VkDevice dev, VkSwapchainKHR sc, uint64_t timeout, VkSemaphore sem, VkFence fence, uint32_t* pIdx) {
-  DevData* d = nullptr; std::shared_ptr<SwapState> s;
-  {
-    std::lock_guard<std::mutex> lk(gMu);
-    d = gDev[dispKey(dev)];
-    auto it = gSwap.find(sc);
-    if (it != gSwap.end()) s = it->second;
-  }
-  VkResult r = d->acquireNextImage(dev, sc, timeout, sem, fence, pIdx);
-  if (s) {
-    mapAcquiredIndexToVirt(d, s.get(), r, pIdx);
-    return handleAcquireResult(d, s.get(), r, pIdx, "acquireNextImage");
-  }
-  return r;
-}
-
-static VKAPI_ATTR VkResult VKAPI_CALL vl_AcquireNextImage2(VkDevice dev, const VkAcquireNextImageInfoKHR* pInfo, uint32_t* pIdx) {
-  DevData* d = nullptr; std::shared_ptr<SwapState> s;
-  {
-    std::lock_guard<std::mutex> lk(gMu);
-    d = gDev[dispKey(dev)];
-    if (pInfo) {
-      auto it = gSwap.find(pInfo->swapchain);
-      if (it != gSwap.end()) s = it->second;
-    }
-  }
-  VkResult r = d->acquireNextImage2(dev, pInfo, pIdx);
-  if (s) {
-    mapAcquiredIndexToVirt(d, s.get(), r, pIdx);
-    return handleAcquireResult(d, s.get(), r, pIdx, "acquireNextImage2");
-  }
-  return r;
-}
-
-static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresentInfoKHR* pPI) {
-  DevData* d = nullptr; std::shared_ptr<SwapState> sSp; std::shared_ptr<PassSwap> psSp; bool anyActive = false;
-  {
-    std::lock_guard<std::mutex> lk(gMu);
-    d = gDev[dispKey(q)];
-    anyActive = !gSwap.empty();
-    if (pPI->swapchainCount >= 1) {
-      auto it = gSwap.find(pPI->pSwapchains[0]);
-      if (it != gSwap.end()) sSp = it->second;
-      else {
-        auto pit = gPassSwap.find(pPI->pSwapchains[0]);
-        if (pit != gPassSwap.end()) psSp = pit->second;
-      }
-    }
-  }
-  std::unique_lock<std::mutex> opLk;
-  SwapState* s = nullptr;
-  if (sSp) {
-    opLk = std::unique_lock<std::mutex>(sSp->opMu);
-    if (sSp->active) s = sSp.get();
-    else opLk.unlock();
-  }
-  PassSwap* ps = psSp.get();
-  if (!s || !s->active || pPI->swapchainCount != 1) {
-    bool triggerOod = false;
-    if (ps && !anyActive) {
-      double now = now_ms();
-      if (!ps->livePath.empty() && (now - ps->lastLivePoll) >= 400.0) {
-        ps->lastLivePoll = now;
-        struct stat st{};
-        if (stat(ps->livePath.c_str(), &st) == 0) {
-          uint64_t stamp = ((uint64_t)st.st_mtim.tv_sec * 1000000000ULL + (uint64_t)st.st_mtim.tv_nsec) ^ ((uint64_t)st.st_size << 1);
-          if (stamp != ps->liveStamp) {
-            ps->liveStamp = stamp;
-            LiveCfg lc = readLiveCfg(ps->livePath);
-            std::string nm = normalizeSrModel(lc.sr);
-            bool srOn = (!nm.empty() && nm != "off");
-            uint32_t wantOvH = 0;
-            if (const char* ire = getenv("VELA_NPUSR_IN_RES"); ire && ire[0]) wantOvH = parseInResHeight(ire);
-            bool ovSpec = false;
-            uint32_t liveOvH = parseInResHeight(lc.inRes, &ovSpec);
-            if (ovSpec) wantOvH = liveOvH;
-            bool ovAllowed = ps->canOverrideRes && sameExtentOverrideAllowed(ps->inW, ps->inH, wantOvH);
-            bool enhanceOk = (nm == "enhance" && ps->canEnhance);
-            bool is900PairPs = is900To1080Dims(ps->inW, ps->inH, ps->targetOutW, ps->targetOutH, 0u);
-            bool needNpuDaemon = (nm != "enhance") && (ovAllowed || !is900PairPs);
-            if (srOn && ps->state == "standby_off") {
-              if (ps->isHdrFloat) {
-                logHdrFloatBypass(ps->fmt, ps->colorSpace, ps->inW, ps->inH);
-                ps->state = "hdr_bypass";
-                ps->lastStatusWrite = now;
-                if (!ps->statusPath.empty()) {
-                  writeSrStatus(ps->statusPath, ps->state.c_str(), "off", ps->inW, ps->inH, ps->outW, ps->outH, 0.0, "");
-                }
-              } else if ((ps->canUpscaleRes || ovAllowed || enhanceOk) && !ps->sentOod) {
-                if (!needNpuDaemon || isNpuDaemonListening()) {
-                  ps->sentOod = true;
-                  if (ovAllowed && !ps->canUpscaleRes) ps->lastTriedOvH = wantOvH;
-                  triggerOod = true;
-                  if (enhanceOk) {
-                    LOGF("ZERO-RESTART LIVE ENHANCE (%ux%u native AA): requesting swapchain recreate", ps->inW, ps->inH);
-                  } else if (ovAllowed && !ps->canUpscaleRes) {
-                    LOGF("ZERO-RESTART LIVE ON + IN_RES (%s, %up on %ux%u): requesting swapchain recreate",
-                         nm.c_str(), wantOvH, ps->inW, ps->inH);
-                  } else {
-                    LOGF("ZERO-RESTART LIVE ON (%s): requesting swapchain recreate %ux%u -> %ux%u",
-                         nm.c_str(), ps->inW, ps->inH, ps->targetOutW, ps->targetOutH);
-                  }
-                } else {
-                  logNpuDaemonDown();
-                  ps->state = "npu_err";
-                  ps->lastStatusWrite = now;
-                  if (!ps->statusPath.empty()) {
-                    writeSrStatus(ps->statusPath, ps->state.c_str(), "off", ps->inW, ps->inH, ps->outW, ps->outH, 0.0, "");
-                  }
-                }
-              } else {
-                ps->state = "idle_res";
-                ps->lastStatusWrite = now;
-                if (!ps->statusPath.empty()) {
-                  writeSrStatus(ps->statusPath, ps->state.c_str(), "off", ps->inW, ps->inH, ps->outW, ps->outH, 0.0, "");
-                }
-              }
-            } else if (srOn && ps->state != "standby_off") {
-              if (enhanceOk && !ps->sentOod) {
-                ps->sentOod = true;
-                triggerOod = true;
-                LOGF("ZERO-RESTART LIVE ENHANCE (%ux%u native AA): requesting swapchain recreate", ps->inW, ps->inH);
-              } else if (ovAllowed && !ps->sentOod && wantOvH != ps->lastTriedOvH) {
-                if (isNpuDaemonListening()) {
-                  ps->sentOod = true;
-                  ps->lastTriedOvH = wantOvH;
-                  triggerOod = true;
-                  LOGF("ZERO-RESTART IN_RES OVERRIDE (%up on %ux%u): requesting swapchain recreate",
-                       wantOvH, ps->inW, ps->inH);
-                } else {
-                  logNpuDaemonDown();
-                  ps->state = "npu_err";
-                  ps->lastStatusWrite = now;
-                  if (!ps->statusPath.empty()) {
-                    writeSrStatus(ps->statusPath, ps->state.c_str(), "off", ps->inW, ps->inH, ps->outW, ps->outH, 0.0, "");
-                  }
-                }
-              } else if (!ovAllowed && wantOvH == 0 && ps->lastTriedOvH != 0) {
-                ps->lastTriedOvH = 0;
-                ps->sentOod = false;
-              }
-            } else if (!srOn && (ps->implicitStandby || nm == "off") && ps->state != "standby_off") {
-              ps->state = "standby_off";
-              ps->sentOod = false;
-              ps->lastTriedOvH = 0;
-              if (!ps->statusPath.empty()) unlink(ps->statusPath.c_str());
-            } else if (!srOn && (wantOvH == 0 || nm == "off")) {
-              ps->sentOod = false;
-              ps->lastTriedOvH = 0;
-            }
-          }
-        } else if (ps->implicitStandby && ps->state != "standby_off") {
-          ps->liveStamp = 0;
-          ps->state = "standby_off";
-          ps->sentOod = false;
-          ps->lastTriedOvH = 0;
-          if (!ps->statusPath.empty()) unlink(ps->statusPath.c_str());
-        }
-      }
-      if (!triggerOod && ps->state != "standby_off" && !ps->statusPath.empty() && (now - ps->lastStatusWrite) >= 1000.0) {
-        ps->lastStatusWrite = now;
-        writeSrStatus(ps->statusPath, ps->state.c_str(), "off", ps->inW, ps->inH, ps->outW, ps->outH, 0.0, "");
-      }
-    }
-    VkResult pr = d->queuePresent(q, pPI);
-    if (triggerOod && (pr == VK_SUCCESS || pr == VK_SUBOPTIMAL_KHR)) {
-      if (d && d->devWaitIdle) d->devWaitIdle(d->dev);
+    VkResult pr = maskPresentRes(d->queuePresent(q, &pi), &pi);
+    if ((s->wantRecreateToPass || s->wantRecreateToNpu) && !s->sentRecreateOod && (pr == VK_SUCCESS || pr == VK_SUBOPTIMAL_KHR)) {
+      s->sentRecreateOod = true;
       if (pPI->pResults && pPI->swapchainCount >= 1) pPI->pResults[0] = VK_ERROR_OUT_OF_DATE_KHR;
       return VK_ERROR_OUT_OF_DATE_KHR;
     }
     return pr;
   }
 
-  uint32_t vIdx = pPI->pImageIndices[0];
-  uint32_t idx = vIdx;
-  bool isVirtMapped = (s->virtImgs.size() < s->realImgs.size());
-  if (isVirtMapped) {
-    std::lock_guard<std::mutex> alk(s->acqMu);
-    if (vIdx < s->virtToReal.size()) {
-      idx = s->virtToReal[vIdx];
-    }
-  }
-  if (vIdx >= s->virtImgs.size() || idx >= s->realImgs.size()) {
-    if (isVirtMapped && vIdx < s->virtBusy.size()) {
-      std::lock_guard<std::mutex> alk(s->acqMu);
-      s->virtBusy[vIdx] = false;
-    }
-    LOGF("queuePresent OOB index vIdx=%u (nVirt=%zu) idx=%u (nReal=%zu) -> passthrough",
-         vIdx, s->virtImgs.size(), idx, s->realImgs.size());
-    return d->queuePresent(q, pPI);
-  }
-  struct VirtBusyReleaseGuard {
-    SwapState* s = nullptr;
-    uint32_t vIdx = 0;
-    bool active = false;
-    void release() {
-      if (active && s) {
-        active = false;
-        std::lock_guard<std::mutex> alk(s->acqMu);
-        if (vIdx < s->virtBusy.size()) s->virtBusy[vIdx] = false;
-      }
-    }
-    ~VirtBusyReleaseGuard() { release(); }
-  } virtRelease{s, vIdx, isVirtMapped};
-  auto recordVirtReaderPack = [&](int sl, uint64_t g) {
-    if (!isVirtMapped) return;
-    std::lock_guard<std::mutex> alk(s->acqMu);
-    if (vIdx < s->virtPackSlot.size()) {
-      s->virtPackSlot[vIdx] = sl;
-      s->virtPackGen[vIdx] = g;
-    }
-  };
-  auto recordVirtReaderUnpack = [&](int pSlot, uint64_t g) {
-    if (!isVirtMapped) return;
-    std::lock_guard<std::mutex> alk(s->acqMu);
-    if (vIdx < s->virtUnpackSlot.size()) {
-      s->virtUnpackSlot[vIdx] = pSlot;
-      s->virtUnpackGen[vIdx] = g;
-    }
-  };
-  if (!s->loggedFrame0) {
-    s->loggedFrame0 = true;
-    if (s->dbgLog) {
-      LOGF("Frame0 present entered: vIdx=%u rIdx=%u %ux%u->%ux%u srEnabled=%d",
-           vIdx, idx, s->inW, s->inH, s->outW, s->outH, (int)s->srEnabled);
-    }
-  }
-  VkImage vImg = s->virtImgs[vIdx];
-  VkImage rImg = s->realImgs[idx];
-
+//// ripped out of queue present
   /* Poll live toggle file (ON/OFF bilinear bypass, or Performance<->Ultra hot-swap) */
   if (s->liveMode) {
     double now = now_ms();
@@ -4939,9 +3487,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
               s->srModel = "enhance";
               s->activeSock = (s->inW == s->outW && s->inH == s->outH) ? "enhance_0ms" : "ewa_jinc2_0ms";
               if (!s->edgeAAExplicit) {
-                s->edgeAA = 0;
-                s->preAA = 0;
-                if (!s->rcasExplicit) s->rcas = 2;
+                s->edgeAA = (s->inW < s->outW) ? 2 : 0;
+                s->preAA = (s->edgeAA >= 1) ? 1 : 0;
               }
               if (s->temporalEnabled && (!s->temporalInited || !s->hasLegacySrCur || s->dsEnhanceToSrCur.empty())) {
                 if (d->devWaitIdle) d->devWaitIdle(d->dev);
@@ -5036,9 +3583,12 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
             s->retryBackoffMs = 2000.0;
             s->nextRetryMs = 0.0;
             if (!s->edgeAAExplicit) {
-              s->edgeAA = 0;
-              s->preAA = 0;
-              if (!s->rcasExplicit) s->rcas = 2;
+              bool exact2x = (s->inW == s->netInW && s->inH == s->netInH && s->netOutW == s->netInW * 2 && s->netOutH == s->netInH * 2);
+              bool ov2x    = (s->sameExtentOverride && s->netOutW == s->netInW * 2 && s->netOutH == s->netInH * 2);
+              bool isCunny = (s->srModel == "cunny" || s->srModel == "cunny_hq");
+              s->edgeAA = ((exact2x || ov2x) && isCunny) ? 2 : (exact2x ? 1 : 0);
+              s->preAA = (s->edgeAA >= 1) ? 1 : 0;
+              if (!s->rcasExplicit) s->rcas = (s->edgeAA >= 2) ? 0 : 2;
             }
             if (oldNetOutW != s->netOutW || oldNetOutH != s->netOutH) {
               destroyPostAaResources(d, s);
@@ -5070,6 +3620,803 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
       }
     }
   }
+  ///////
+/// This massive codeblock is ripped out vl_QueuePresent, I don't think it belongs there, it might fit better somewhere else.
+  if (!ps->livePath.empty() && (now - ps->lastLivePoll) >= 400.0) {
+        ps->lastLivePoll = now;
+        struct stat st{};
+        if (stat(ps->livePath.c_str(), &st) == 0) {
+          uint64_t stamp = ((uint64_t)st.st_mtim.tv_sec * 1000000000ULL + (uint64_t)st.st_mtim.tv_nsec) ^ ((uint64_t)st.st_size << 1);
+          if (stamp != ps->liveStamp) {
+            ps->liveStamp = stamp;
+            LiveCfg lc = readLiveCfg(ps->livePath);
+            std::string nm = normalizeSrModel(lc.sr);
+            bool srOn = (!nm.empty() && nm != "off");
+            uint32_t wantOvH = 0;
+            if (const char* ire = getenv("VELA_NPUSR_IN_RES"); ire && ire[0]) wantOvH = parseInResHeight(ire);
+            bool ovSpec = false;
+            uint32_t liveOvH = parseInResHeight(lc.inRes, &ovSpec);
+            if (ovSpec) wantOvH = liveOvH;
+            bool ovAllowed = ps->canOverrideRes && sameExtentOverrideAllowed(ps->inW, ps->inH, wantOvH);
+            bool enhanceOk = (nm == "enhance" && ps->canEnhance);
+            bool is900PairPs = is900To1080Dims(ps->inW, ps->inH, ps->targetOutW, ps->targetOutH, 0u);
+            bool needNpuDaemon = (nm != "enhance") && (ovAllowed || !is900PairPs);
+            if (srOn && ps->state == "standby_off") {
+              if (ps->isHdrFloat) {
+                logHdrFloatBypass(ps->fmt, ps->colorSpace, ps->inW, ps->inH);
+                ps->state = "hdr_bypass";
+                ps->lastStatusWrite = now;
+                if (!ps->statusPath.empty()) {
+                  writeSrStatus(ps->statusPath, ps->state.c_str(), "off", ps->inW, ps->inH, ps->outW, ps->outH, 0.0, "");
+                }
+              } else if ((ps->canUpscaleRes || ovAllowed || enhanceOk) && !ps->sentOod) {
+                if (!needNpuDaemon || isNpuDaemonListening()) {
+                  ps->sentOod = true;
+                  if (ovAllowed && !ps->canUpscaleRes) ps->lastTriedOvH = wantOvH;
+                  triggerOod = true;
+                  if (enhanceOk) {
+                    LOGF("ZERO-RESTART LIVE ENHANCE (%ux%u native AA): requesting swapchain recreate", ps->inW, ps->inH);
+                  } else if (ovAllowed && !ps->canUpscaleRes) {
+                    LOGF("ZERO-RESTART LIVE ON + IN_RES (%s, %up on %ux%u): requesting swapchain recreate",
+                         nm.c_str(), wantOvH, ps->inW, ps->inH);
+                  } else {
+                    LOGF("ZERO-RESTART LIVE ON (%s): requesting swapchain recreate %ux%u -> %ux%u",
+                         nm.c_str(), ps->inW, ps->inH, ps->targetOutW, ps->targetOutH);
+                  }
+                } else {
+                  logNpuDaemonDown();
+                  ps->state = "npu_err";
+                  ps->lastStatusWrite = now;
+                  if (!ps->statusPath.empty()) {
+                    writeSrStatus(ps->statusPath, ps->state.c_str(), "off", ps->inW, ps->inH, ps->outW, ps->outH, 0.0, "");
+                  }
+                }
+              } else {
+                ps->state = "idle_res";
+                ps->lastStatusWrite = now;
+                if (!ps->statusPath.empty()) {
+                  writeSrStatus(ps->statusPath, ps->state.c_str(), "off", ps->inW, ps->inH, ps->outW, ps->outH, 0.0, "");
+                }
+              }
+            } else if (srOn && ps->state != "standby_off") {
+              if (enhanceOk && !ps->sentOod) {
+                ps->sentOod = true;
+                triggerOod = true;
+                LOGF("ZERO-RESTART LIVE ENHANCE (%ux%u native AA): requesting swapchain recreate", ps->inW, ps->inH);
+              } else if (ovAllowed && !ps->sentOod && wantOvH != ps->lastTriedOvH) {
+                if (isNpuDaemonListening()) {
+                  ps->sentOod = true;
+                  ps->lastTriedOvH = wantOvH;
+                  triggerOod = true;
+                  LOGF("ZERO-RESTART IN_RES OVERRIDE (%up on %ux%u): requesting swapchain recreate",
+                       wantOvH, ps->inW, ps->inH);
+                } else {
+                  logNpuDaemonDown();
+                  ps->state = "npu_err";
+                  ps->lastStatusWrite = now;
+                  if (!ps->statusPath.empty()) {
+                    writeSrStatus(ps->statusPath, ps->state.c_str(), "off", ps->inW, ps->inH, ps->outW, ps->outH, 0.0, "");
+                  }
+                }
+              } else if (!ovAllowed && wantOvH == 0 && ps->lastTriedOvH != 0) {
+                ps->lastTriedOvH = 0;
+                ps->sentOod = false;
+              }
+            } else if (!srOn && (ps->implicitStandby || nm == "off") && ps->state != "standby_off") {
+              ps->state = "standby_off";
+              ps->sentOod = false;
+              ps->lastTriedOvH = 0;
+              if (!ps->statusPath.empty()) unlink(ps->statusPath.c_str());
+            } else if (!srOn && (wantOvH == 0 || nm == "off")) {
+              ps->sentOod = false;
+              ps->lastTriedOvH = 0;
+            }
+          }
+        } else if (ps->implicitStandby && ps->state != "standby_off") {
+          ps->liveStamp = 0;
+          ps->state = "standby_off";
+          ps->sentOod = false;
+          ps->lastTriedOvH = 0;
+          if (!ps->statusPath.empty()) unlink(ps->statusPath.c_str());
+        }
+      }
+      if (!triggerOod && ps->state != "standby_off" && !ps->statusPath.empty() && (now - ps->lastStatusWrite) >= 1000.0) {
+        ps->lastStatusWrite = now;
+        writeSrStatus(ps->statusPath, ps->state.c_str(), "off", ps->inW, ps->inH, ps->outW, ps->outH, 0.0, "");
+      }
+    }
+ ///////////
+
+static void spoofSurfCaps(VkSurfaceCapabilitiesKHR* caps) {
+  if (getenv("VELA_NPUSR_NO_SPOOF") && atoi(getenv("VELA_NPUSR_NO_SPOOF")) != 0) return;
+  
+  bool implicitStandby = false;
+  if (!resolveSrLiveContext(livePath, implicitStandby)) return;
+  std::string rawSr, resSpec;
+  if (!livePath.empty()) {
+    LiveCfg lc = readLiveCfg(livePath);
+    rawSr = lc.sr;
+    resSpec = lc.res;
+    std::string nm = normalizeSrModel(lc.sr);
+    if (nm == "off" || (implicitStandby && nm.empty())) return;
+    if (implicitStandby && (resSpec.empty() || resSpec == "game")) return;
+  } else if (implicitStandby) {
+    return;
+  }
+  uint32_t wantW = 0, wantH = 0;
+  if (resolveRenderRes(resSpec, caps->currentExtent.width, caps->currentExtent.height, rawSr, wantW, wantH)) {
+    caps->currentExtent.width  = wantW;
+    caps->currentExtent.height = wantH;
+    if (caps->minImageExtent.width  > wantW) caps->minImageExtent.width  = wantW;
+    if (caps->minImageExtent.height > wantH) caps->minImageExtent.height = wantH;
+    if (caps->maxImageExtent.width  > wantW) caps->maxImageExtent.width  = wantW;
+    if (caps->maxImageExtent.height > wantH) caps->maxImageExtent.height = wantH;
+  }
+}
+static VKAPI_ATTR VkResult VKAPI_CALL vl_GetPhysSurfCaps(VkPhysicalDevice pdev, VkSurfaceKHR surf, VkSurfaceCapabilitiesKHR* caps) {
+  InstData* id = nullptr;
+  { std::lock_guard<std::mutex> lk(gMu); id = gInst[dispKey(pdev)]; }
+  VkResult r = id->getSurfCaps(pdev, surf, caps);
+  if (r == VK_SUCCESS) spoofSurfCaps(caps);
+  return r;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL vl_GetPhysSurfCaps2(VkPhysicalDevice pdev, const VkPhysicalDeviceSurfaceInfo2KHR* info, VkSurfaceCapabilities2KHR* caps2) {
+  InstData* id = nullptr;
+  { std::lock_guard<std::mutex> lk(gMu); id = gInst[dispKey(pdev)]; }
+  if (!id || !id->getSurfCaps2) return VK_ERROR_EXTENSION_NOT_PRESENT;
+  VkResult r = id->getSurfCaps2(pdev, info, caps2);
+  if (r == VK_SUCCESS && caps2) spoofSurfCaps(&caps2->surfaceCapabilities);
+  return r;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL vl_CreateSwapchain(VkDevice dev, const VkSwapchainCreateInfoKHR* pCI, const VkAllocationCallbacks* pA, VkSwapchainKHR* pSC) {
+  DevData* d = nullptr;
+  std::shared_ptr<SwapState> oldSwapToTeardown;
+  {
+    std::lock_guard<std::mutex> lk(gMu);
+    d = gDev[dispKey(dev)];
+    if (pCI && pCI->oldSwapchain != VK_NULL_HANDLE) {
+      auto oit = gSwap.find(pCI->oldSwapchain);
+      if (oit != gSwap.end()) {
+        oldSwapToTeardown = oit->second;
+        gSwap.erase(oit);
+      }
+      gPassSwap.erase(pCI->oldSwapchain);
+    }
+  }
+  /* Teardown oldSwapchain resources BEFORE creating new swapchain / initSwapNpu (-40..70 MiB resize spike & 0 daemon slot collision!) */
+  if (oldSwapToTeardown && d) {
+    teardownSwapState(d, oldSwapToTeardown.get());
+    oldSwapToTeardown.reset();
+  }
+;
+  bool implicitStandby = false;
+  if (!resolveSrLiveContext(livePath, implicitStandby)) {
+    return d->createSwapchain(dev, pCI, pA, pSC);
+  }
+  LiveCfg initLc{};
+  uint64_t initLiveStamp = 0;
+  if (!livePath.empty()) {
+    struct stat stInit{};
+    if (stat(livePath.c_str(), &stInit) == 0) {
+      initLiveStamp = ((uint64_t)stInit.st_mtim.tv_sec * 1000000000ULL + (uint64_t)stInit.st_mtim.tv_nsec) ^ ((uint64_t)stInit.st_size << 1);
+    }
+    initLc = readLiveCfg(livePath);
+  }
+  bool standbyOff = false;
+  if (!livePath.empty()) {
+    int nm = parse_Settings(initLc.sr);
+    if ( nm == 0 && implicitStandby ) standbyOff = true;
+  }
+  uint32_t overrideInH = 0;
+  if (!standbyOff) {
+    if (const char* ire = getenv("VELA_NPUSR_IN_RES"); ire && ire[0]) {
+      overrideInH = parseInResHeight(ire);
+    }
+    bool ovSpec = false;
+    uint32_t liveOvH = parseInResHeight(initLc.inRes, &ovSpec);
+    if (ovSpec) overrideInH = liveOvH;
+  }
+
+  VkSwapchainCreateInfoKHR modCI = *pCI;
+  uint32_t inW = pCI->imageExtent.width, inH = pCI->imageExtent.height;
+  uint32_t outW = inW, outH = inH;
+  uint32_t surfW = 0, surfH = 0, maxW = 0, maxH = 0;
+  uint32_t targetOutW = inW, targetOutH = inH;
+  uint32_t forceOutW = 0, forceOutH = 0;
+  
+  /* Allow exact 640x360 to route through shipped cunny_m2x_360_d2s2 (->720p) + swapchain blit (+1.62/+1.66 dB!) */
+  bool allow360 = (inW == 640 && inH == 360);
+  if ((inW < 640 || inH < 400) && !allow360) {
+    /* Pure zero-overhead passthrough for tiny splash/launcher/helper windows (< 640x400) */
+    return d->createSwapchain(dev, pCI, pA, pSC);
+  }
+  
+  bool want15x = getenv("VELA_NPUSR_15X") && atoi(getenv("VELA_NPUSR_15X")) != 0;
+  
+  VkImageUsageFlags surfUsage = 0;
+  if (d->id->getSurfCaps) {
+    VkSurfaceCapabilitiesKHR caps{};
+    if (d->id->getSurfCaps(d->pdev, pCI->surface, &caps) == VK_SUCCESS) {
+      surfW = caps.currentExtent.width; surfH = caps.currentExtent.height;
+      maxW = caps.maxImageExtent.width; maxH = caps.maxImageExtent.height;
+      surfUsage = caps.supportedUsageFlags;
+    }
+  }
+  bool isGamescope = (getenv("ENABLE_GAMESCOPE_WSI") && atoi(getenv("ENABLE_GAMESCOPE_WSI")) != 0) ||
+                     (getenv("GAMESCOPE_WAYLAND_DISPLAY") != nullptr);
+  uint32_t dispW = 0, dispH = 0;
+  detectDisplayRes(dispW, dispH);
+  auto surfFits = [&](uint32_t w, uint32_t h) {
+    if (surfW == 0 || surfW == 0xFFFFFFFFu) return true;
+    if (surfW >= w && surfH >= h) return true;
+    /* Gamescope resizes the XWayland client window to match the game's chosen resolution
+     * (e.g. surf=960x540 or 1280x720) even on a 1080p display, while gamescope-wsi allows
+     * presenting a larger swapchain up to maxImageExtent (1920x1080). Try creating outW x outH;
+     * if the surface rejects it, line below cleanly falls back to pCI. */
+    if (isGamescope && (maxW == 0 || (maxW >= w && maxH >= h))) return true;
+    return false;
+  };
+  bool isHdr10Pq = (pCI->imageColorSpace == VK_COLOR_SPACE_HDR10_ST2084_EXT);
+  bool hdrBypassEnv = (getenv("VELA_NPUSR_HDR_BYPASS") && atoi(getenv("VELA_NPUSR_HDR_BYPASS")) != 0);
+  bool isScRgb = !hdrBypassEnv && (pCI->imageFormat == VK_FORMAT_R16G16B16A16_SFLOAT);
+  bool isHdrFloat = (isScRgb ? false : (pCI->imageFormat == VK_FORMAT_R16G16B16A16_SFLOAT)) ||
+                     pCI->imageFormat == VK_FORMAT_R16G16B16A16_UNORM ||
+                     pCI->imageFormat == VK_FORMAT_R32G32B32A32_SFLOAT ||
+                     pCI->imageFormat == VK_FORMAT_B10G11R11_UFLOAT_PACK32 ||
+                     (!isScRgb && pCI->imageColorSpace == VK_COLOR_SPACE_EXTENDED_SRGB_LINEAR_EXT) ||
+                     (hdrBypassEnv && isHdr10Pq);
+  bool is10BitSwap = (pCI->imageFormat == VK_FORMAT_A2B10G10R10_UNORM_PACK32 ||
+                      pCI->imageFormat == VK_FORMAT_A2R10G10B10_UNORM_PACK32);
+  bool fmtBlitOk = !is10BitSwap || hasFormatFeature(d, pCI->imageFormat, VK_FORMAT_FEATURE_BLIT_DST_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT);
+
+  if (!standbyOff) {
+    LOGF("vkCreateSwapchainKHR req %ux%u fmt=%d cs=%d usage=0x%x (15x=%d hdrPq=%d scRgb=%d surf=%ux%u max=%ux%u disp=%ux%u gs=%d)",
+         inW, inH, (int)pCI->imageFormat, (int)pCI->imageColorSpace, (unsigned)pCI->imageUsage,
+         (int)want15x, (int)isHdr10Pq, (int)isScRgb, surfW, surfH, maxW, maxH, dispW, dispH, (int)isGamescope);
+    if (isHdrFloat) {
+      logHdrFloatBypass(pCI->imageFormat, pCI->imageColorSpace, inW, inH);
+    } else if (!fmtBlitOk) {
+      LOGF("10-bit swapchain fmt=%d lacks BLIT_DST/SAMPLED feature -> lossless passthrough", (int)pCI->imageFormat);
+    }
+  } else if (!implicitStandby) {
+    LOGF("vkCreateSwapchainKHR %ux%u: live file sr=off -> zero-copy standby passthrough (no NPU connection)", inW, inH);
+  }
+
+  
+  bool isValidInput = false;
+  bool canUpscaleRes = false;
+  bool useInResOverride = false;
+  bool npuInitFailed = false;
+
+  std::string outSpec;
+  if (const char* oe = getenv("VELA_NPUSR_OUT"); oe && oe[0]) outSpec = oe;
+  if (outSpec.empty() && !initLc.outRes.empty()) {
+    outSpec = initLc.outRes;
+  }
+  if (!outSpec.empty()) {
+    unsigned pw = 0, ph = 0;
+    if (sscanf(outSpec.c_str(), "%ux%u", &pw, &ph) == 2 || sscanf(outSpec.c_str(), "%uX%u", &pw, &ph) == 2) {
+      forceOutW = pw; forceOutH = ph;
+    }
+  
+  //std::string initSrNorm = normalizeSrModel(initLc.sr);
+  //if (initSrNorm.empty()) {
+  //  if (const char* me = getenv("VELA_NPUSR_MODEL"); me && me[0]) initSrNorm = normalizeSrModel(me);
+  //}
+  
+    /* Accept ANY render resolution smaller than the real display surface (including 16:10, 4:3 Nova, & ultrawide!) */
+
+    if (targetOutW > inW && targetOutH > inH) {
+      isValidInput = true;
+      if (surfFits(targetOutW, targetOutH)) {
+        canUpscaleRes = true;
+        if (!standbyOff) {
+          if (!is900Pair && !wantEnhanceModel && !isNpuDaemonListening()) {
+            logNpuDaemonDown();
+            npuInitFailed = true;
+          } else {
+            outW = targetOutW; outH = targetOutH;
+            modCI.imageExtent = {outW, outH};
+            modCI.imageUsage |= VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+            wantUpscale = true;
+          }
+        }
+      } else if (!standbyOff) {
+        LOGF("Surface cap prevents %ux%u -> %ux%u (surf=%ux%u max=%ux%u gs=%d)",
+             inW, inH, targetOutW, targetOutH, surfW, surfH, maxW, maxH, (int)isGamescope);
+      }
+    } else if (sameExtentOverrideAllowed(inW, inH, overrideInH)) {
+      isValidInput = true;
+      canUpscaleRes = true;
+      targetOutW = inW;
+      targetOutH = inH;
+      if (!standbyOff) {
+        if (!wantEnhanceModel && !isNpuDaemonListening()) {
+          logNpuDaemonDown();
+          npuInitFailed = true;
+        } else {
+          outW = inW; outH = inH;
+          modCI.imageExtent = {outW, outH};
+          modCI.imageUsage |= VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+          wantUpscale = true;
+          useInResOverride = true;
+        }
+      }
+    } else if (overrideInH == 0 && inW >= 1280u && inH >= 720u &&
+               (targetOutW == inW || targetOutW == 0u) && (targetOutH == inH || targetOutH == 0u)) {
+      canEnhanceNative = true;
+      targetOutW = inW;
+      targetOutH = inH;
+      if (!standbyOff && wantEnhanceModel) {
+        outW = inW; outH = inH;
+        modCI.imageExtent = {outW, outH};
+        modCI.imageUsage |= VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        wantUpscale = true;
+      }
+    }
+  }
+
+  /* Single-active-SR-swapchain-per-device guard: takeover replaced/same-surface/larger swapchains; only bypass strictly smaller secondary aux swapchains */
+  if (wantUpscale > 0) {
+    bool anotherActive = false;
+    std::vector<std::shared_ptr<SwapState>> replacedSwaps;
+    uint64_t newArea = (uint64_t)inW * (uint64_t)inH;
+    {
+      std::lock_guard<std::mutex> lk(gMu);
+      for (auto it = gSwap.begin(); it != gSwap.end(); ) {
+        auto& st = it->second;
+        if (st && st->ownerDev == d && st->active) {
+          uint64_t exArea = (uint64_t)st->inW * (uint64_t)st->inH;
+          if (st->surface == pCI->surface || newArea >= exArea) {
+            replacedSwaps.push_back(st);
+            it = gSwap.erase(it);
+            continue;
+          } else {
+            anotherActive = true;
+          }
+        }
+        ++it;
+      }
+    }
+    for (auto& st : replacedSwaps) {
+      LOGF("Single-active-SR takeover: tore down replaced %ux%u swapchain for %ux%u (sameSurf=%d)",
+           st->inW, st->inH, inW, inH, (int)(st->surface == pCI->surface));
+      teardownSwapState(d, st.get());
+    }
+    if (anotherActive) {
+      LOGF("Single-active-SR guard: another SR swapchain is active on this device -> passthrough %ux%u", inW, inH);
+      wantUpscale = false;
+      modCI = *pCI;
+    }
+  }
+
+  bool addedStorage = false, addedMutable = false;
+  bool hasAppFmtList = false;
+  VkFormat unormFmt = toUnorm(pCI->imageFormat);
+  bool appFmtListHasUnorm = false;
+  bool appFmtListAllStorage = true;
+  for (const auto* n = (const VkBaseInStructure*)pCI->pNext; n; n = n->pNext) {
+    if (n->sType == VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO) {
+      hasAppFmtList = true;
+      const auto* fl = (const VkImageFormatListCreateInfo*)n;
+      for (uint32_t fi = 0; fi < fl->viewFormatCount; fi++) {
+        if (fl->pViewFormats[fi] == unormFmt) appFmtListHasUnorm = true;
+        if (!hasFormatFeature(d, fl->pViewFormats[fi], VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT)) {
+          appFmtListAllStorage = false;
+        }
+      }
+      break;
+    }
+  }
+  bool fmtListHasUnorm = !hasAppFmtList || appFmtListHasUnorm;
+  VkFormat viewFmts[2] = { pCI->imageFormat, unormFmt };
+  VkImageFormatListCreateInfo fmtList{VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO, modCI.pNext, 2, viewFmts};
+  if (wantUpscale && d->hasWriteWithoutFmt && (surfUsage & VK_IMAGE_USAGE_STORAGE_BIT)) {
+    bool isDirectNativeFmt = (pCI->imageFormat == VK_FORMAT_B8G8R8A8_UNORM ||
+                              pCI->imageFormat == VK_FORMAT_R8G8B8A8_UNORM ||
+                              pCI->imageFormat == VK_FORMAT_A2B10G10R10_UNORM_PACK32 ||
+                              pCI->imageFormat == VK_FORMAT_R16G16B16A16_SFLOAT);
+    bool isSrgbFmt = (pCI->imageFormat == VK_FORMAT_B8G8R8A8_SRGB ||
+                      pCI->imageFormat == VK_FORMAT_R8G8B8A8_SRGB);
+    if (isDirectNativeFmt && hasFormatFeature(d, pCI->imageFormat, VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) &&
+        (!hasAppFmtList || appFmtListAllStorage)) {
+      /* Direct BGRA8 / RGBA8 / A2B10G10R10 storage write: skip when app format list includes non-storage sRGB views! */
+      modCI.imageUsage |= VK_IMAGE_USAGE_STORAGE_BIT;
+      addedStorage = true;
+      fmtListHasUnorm = true;
+    } else if (isSrgbFmt && hasFormatFeature(d, unormFmt, VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT)) {
+      if ((pCI->flags & VK_SWAPCHAIN_CREATE_MUTABLE_FORMAT_BIT_KHR) && fmtListHasUnorm) {
+        modCI.imageUsage |= VK_IMAGE_USAGE_STORAGE_BIT;
+        if (!hasAppFmtList && d->hasSwapMutableFmt) modCI.pNext = &fmtList;
+        addedStorage = true;
+      } else if (d->hasSwapMutableFmt && !hasAppFmtList && !(pCI->flags & VK_SWAPCHAIN_CREATE_MUTABLE_FORMAT_BIT_KHR)) {
+        modCI.imageUsage |= VK_IMAGE_USAGE_STORAGE_BIT;
+        modCI.flags |= VK_SWAPCHAIN_CREATE_MUTABLE_FORMAT_BIT_KHR;
+        modCI.pNext = &fmtList;
+        addedStorage = true;
+        addedMutable = true;
+        fmtListHasUnorm = true;
+      }
+    }
+  }
+
+  VkResult r = d->createSwapchain(dev, &modCI, pA, pSC);
+  if (r != VK_SUCCESS && wantUpscale && (addedStorage || addedMutable)) {
+    addedStorage = false;
+    modCI.imageUsage &= ~VK_IMAGE_USAGE_STORAGE_BIT;
+    if (addedMutable) {
+      modCI.flags &= ~VK_SWAPCHAIN_CREATE_MUTABLE_FORMAT_BIT_KHR;
+      addedMutable = false;
+    }
+    modCI.pNext = pCI->pNext;
+    r = d->createSwapchain(dev, &modCI, pA, pSC);
+  }
+  if (r != VK_SUCCESS && wantUpscale) {
+    /* Fallback to original createInfo if surface rejected 2x extent */
+    LOGF("createSwapchain %ux%u rejected (rc=%d) -> fallback to %ux%u", outW, outH, (int)r, inW, inH);
+    wantUpscale = false;
+    r = d->createSwapchain(dev, pCI, pA, pSC);
+  }
+  if (r == VK_SUCCESS && wantUpscale) {
+    auto s = std::make_shared<SwapState>();
+    s->ownerDev = d;
+    s->sc = *pSC; s->surface = pCI->surface; s->isGamescopeUpscaled = isGamescope;
+    s->fmt = pCI->imageFormat; s->colorSpace = pCI->imageColorSpace; s->isHdr10Pq = isHdr10Pq; s->isScRgb = isScRgb;
+    s->inW = inW; s->inH = inH; s->outW = outW; s->outH = outH;
+    s->overrideInH = (overrideInH > 0 && overrideInH < inH) ? overrideInH : 0;
+    s->sameExtentOverride = useInResOverride;
+    s->swapHasStorage = addedStorage || ((pCI->imageUsage & VK_IMAGE_USAGE_STORAGE_BIT) != 0);
+    s->swapHasMutable = addedMutable || ((pCI->flags & VK_SWAPCHAIN_CREATE_MUTABLE_FORMAT_BIT_KHR) != 0);
+    s->swapFmtListHasUnorm = fmtListHasUnorm;
+    uint32_t cnt = 0; d->getSwapchainImages(dev, *pSC, &cnt, nullptr);
+    s->realImgs.resize(cnt); d->getSwapchainImages(dev, *pSC, &cnt, s->realImgs.data());
+    if (!initSwapNpu(d, s.get(), pCI)) {
+      bool liveOff = !s->srEnabled;
+      uint64_t offStamp = s->liveStamp;
+      teardownSwapState(d, s.get());
+      d->destroySwapchain(dev, *pSC, pA);
+      *pSC = VK_NULL_HANDLE;
+      VkSwapchainCreateInfoKHR fallbackCI = *pCI;
+      fallbackCI.oldSwapchain = VK_NULL_HANDLE;
+      r = d->createSwapchain(dev, &fallbackCI, pA, pSC);
+      if (liveOff) {
+        standbyOff = true;
+        if (useInResOverride) {
+          canUpscaleRes = false;
+          canEnhanceNative = (inW >= 1280u && inH >= 720u &&
+                              (targetOutW == inW || targetOutW == 0u) && (targetOutH == inH || targetOutH == 0u));
+        }
+        initLiveStamp = offStamp;
+      } else {
+        npuInitFailed = true;
+      }
+      wantUpscale = false;
+    } else {
+      std::lock_guard<std::mutex> lk(gMu);
+      gSwap[*pSC] = s;
+    }
+  }
+  
+  if (r == VK_SUCCESS && (!wantUpscale || npuInitFailed) && inW >= 320 && inH >= 180) {
+    if (!livePath.empty()) {
+      auto ps = std::make_shared<PassSwap>();
+      ps->ownerDev = d;
+      ps->inW = inW; ps->inH = inH;
+      ps->targetOutW = targetOutW; ps->targetOutH = targetOutH;
+      ps->fmt = pCI->imageFormat;
+      ps->colorSpace = pCI->imageColorSpace;
+      ps->isHdrFloat = isHdrFloat;
+      ps->canUpscaleRes = canUpscaleRes && !npuInitFailed && !isHdrFloat;
+      ps->canOverrideRes = !isHdrFloat && fmtBlitOk && inW >= 640u && inW <= 3840u && inH >= 540u && inH <= 2160u;
+      ps->canEnhance = !isHdrFloat && fmtBlitOk && canEnhanceNative;
+      ps->lastTriedOvH = (overrideInH > 0 && npuInitFailed) ? overrideInH : 0u;
+      ps->implicitStandby = implicitStandby;
+      ps->livePath = livePath;
+      ps->liveStamp = initLiveStamp;
+      if (standbyOff) {
+        ps->state = "standby_off";
+        ps->outW = inW; ps->outH = inH;
+      } else if (isHdrFloat) {
+        ps->state = "hdr_bypass";
+        ps->outW = inW; ps->outH = inH;
+      } else if (npuInitFailed) {
+        ps->state = "npu_err";
+        ps->outW = inW; ps->outH = inH;
+      } else if (isValidInput) {
+        ps->state = "surf_cap";
+        ps->outW = (maxW > 0 && maxW < 16384) ? maxW : surfW;
+        ps->outH = (maxH > 0 && maxH < 16384) ? maxH : surfH;
+      } else {
+        ps->state = "idle_res";
+        ps->outW = inW; ps->outH = inH;
+      }
+      ps->statusPath = statusPathFromLive(livePath);
+      ps->lastStatusWrite = now_ms();
+      bool hasActive = false;
+      {
+        std::lock_guard<std::mutex> lk(gMu);
+        gPassSwap[*pSC] = ps;
+        hasActive = !gSwap.empty();
+      }
+      if (!hasActive && ps->state != "standby_off") {
+        writeSrStatus(ps->statusPath, ps->state.c_str(), "off", ps->inW, ps->inH, ps->outW, ps->outH, 0.0, "");
+      } else if (!hasActive && !implicitStandby && ps->state == "standby_off" && !ps->statusPath.empty()) {
+        unlink(ps->statusPath.c_str());
+      }
+    }
+  }
+  return r;
+}
+
+static VKAPI_ATTR void VKAPI_CALL vl_DestroySwapchain(VkDevice dev, VkSwapchainKHR sc, const VkAllocationCallbacks* pA) {
+  DevData* d = nullptr; std::shared_ptr<SwapState> s; std::shared_ptr<PassSwap> ps; bool noMoreSwaps = false;
+  {
+    std::lock_guard<std::mutex> lk(gMu);
+    d = gDev[dispKey(dev)];
+    auto it = gSwap.find(sc);
+    if (it != gSwap.end()) { s = it->second; gSwap.erase(it); }
+    auto pit = gPassSwap.find(sc);
+    if (pit != gPassSwap.end()) { ps = pit->second; gPassSwap.erase(pit); }
+    noMoreSwaps = gSwap.empty() && gPassSwap.empty();
+  }
+  if (s) {
+    if (noMoreSwaps && !s->statusPath.empty()) unlink(s->statusPath.c_str());
+    teardownSwapState(d, s.get());
+  }
+  if (ps) {
+    if (ps->sentOod && d && d->devWaitIdle) {
+      d->devWaitIdle(d->dev);
+    }
+    if (noMoreSwaps && !ps->statusPath.empty()) unlink(ps->statusPath.c_str());
+  }
+  if (d && d->destroySwapchain) d->destroySwapchain(dev, sc, pA);
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL vl_GetSwapchainImages(VkDevice dev, VkSwapchainKHR sc, uint32_t* cnt, VkImage* imgs) {
+  DevData* d = nullptr; std::shared_ptr<SwapState> s;
+  { std::lock_guard<std::mutex> lk(gMu); d = gDev[dispKey(dev)]; auto it = gSwap.find(sc); if (it != gSwap.end()) s = it->second; }
+  if (s && s->active) {
+    std::lock_guard<std::mutex> opLk(s->opMu);
+    if (s->active) {
+      uint32_t n = (uint32_t)s->virtImgs.size();
+      if (!imgs) { *cnt = n; return VK_SUCCESS; }
+      uint32_t w = *cnt < n ? *cnt : n;
+      for (uint32_t i = 0; i < w; i++) imgs[i] = s->virtImgs[i];
+      *cnt = w;
+      return w < n ? VK_INCOMPLETE : VK_SUCCESS;
+    }
+  }
+  return d->getSwapchainImages(dev, sc, cnt, imgs);
+}
+
+static bool isExpectedSuboptimal(DevData* d, SwapState* s) {
+  if (!s || !s->surface || !d || !d->id || !d->id->getSurfCaps) return s && s->isGamescopeUpscaled;
+  double now = now_ms();
+  if (now - s->lastSuboptCheckMs < 200.0) return s->lastSuboptExpected;
+  s->lastSuboptCheckMs = now;
+  VkSurfaceCapabilitiesKHR caps{};
+  if (d->id->getSurfCaps(d->pdev, s->surface, &caps) != VK_SUCCESS) {
+    s->lastSuboptExpected = s->isGamescopeUpscaled;
+    return s->lastSuboptExpected;
+  }
+  uint32_t cw = caps.currentExtent.width, ch = caps.currentExtent.height;
+  bool sizeUnchanged = (cw == 0xFFFFFFFFu) ||
+                       (cw == s->outW && ch == s->outH) ||
+                       (s->isGamescopeUpscaled && cw == s->inW && ch == s->inH);
+  s->lastSuboptExpected = sizeUnchanged;
+  return sizeUnchanged;
+}
+
+static VkResult handleAcquireResult(DevData* d, SwapState* s, VkResult r, uint32_t* pIdx, const char* fnName) {
+  if (!s || !s->active || r == VK_SUCCESS) return r;
+  if (r == VK_SUBOPTIMAL_KHR) {
+    if (isExpectedSuboptimal(d, s)) {
+      if (!s->loggedSuboptimal) {
+        s->loggedSuboptimal = true;
+        LOGF("%s VK_SUBOPTIMAL_KHR (expected extent/transform match %ux%u->%ux%u; suppressing further per-frame logs)",
+             fnName, s->inW, s->inH, s->outW, s->outH);
+      }
+      return VK_SUCCESS;
+    }
+    if (!s->loggedSuboptimal) {
+      s->loggedSuboptimal = true;
+      LOGF("%s VK_SUBOPTIMAL_KHR (surface resized -> propagating to app)", fnName);
+    }
+    return VK_SUBOPTIMAL_KHR;
+  }
+  if (r < 0) {
+    double now = now_ms();
+    if (s->acqErrLogCount < 3 || (now - s->lastAcqErrLogMs) >= 5000.0) {
+      s->acqErrLogCount++;
+      s->lastAcqErrLogMs = now;
+      LOGF("%s error rc=%d (idx=%u)", fnName, (int)r, pIdx ? *pIdx : 999u);
+    }
+  }
+  return r;
+}
+
+static void mapAcquiredIndexToVirt(SwapState* s, VkResult r, uint32_t* pIdx) {
+  if (!s || !s->active || !pIdx) return;
+  if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) return;
+  std::lock_guard<std::mutex> alk(s->acqMu);
+  uint32_t nVirt = (uint32_t)s->virtToReal.size();
+  if (nVirt == 0 || nVirt >= s->realImgs.size()) return;
+  uint32_t realIdx = *pIdx;
+  uint32_t chosen = s->virtCursor % nVirt;
+  for (uint32_t k = 0; k < nVirt; k++) {
+    uint32_t cand = (s->virtCursor + k) % nVirt;
+    if (!s->virtBusy[cand]) { chosen = cand; break; }
+  }
+  s->virtBusy[chosen] = true;
+  s->virtToReal[chosen] = realIdx;
+  s->virtCursor = (chosen + 1u) % nVirt;
+  if (s->dbgLog && !s->loggedFrame0) {
+    LOGF("Frame0 acquire map: realIdx=%u -> virtIdx=%u (nVirt=%u nReal=%zu rc=%d)",
+         realIdx, chosen, nVirt, s->realImgs.size(), (int)r);
+  }
+  *pIdx = chosen;
+}
+
+struct VelaReleaseSwapchainImagesInfo {
+  VkStructureType sType;
+  const void* pNext;
+  VkSwapchainKHR swapchain;
+  uint32_t imageIndexCount;
+  const uint32_t* pImageIndices;
+};
+
+static VkResult vl_ReleaseSwapchainImagesImpl(VkDevice dev, const void* pReleaseInfoPtr, bool isKhr) {
+  DevData* d = nullptr;
+  std::shared_ptr<SwapState> s;
+  const auto* pInfo = (const VelaReleaseSwapchainImagesInfo*)pReleaseInfoPtr;
+  {
+    std::lock_guard<std::mutex> lk(gMu);
+    d = gDev[dispKey(dev)];
+    if (pInfo) {
+      auto it = gSwap.find(pInfo->swapchain);
+      if (it != gSwap.end()) s = it->second;
+    }
+  }
+  auto fn = (d ? (isKhr ? d->releaseSwapchainImagesKhr : d->releaseSwapchainImagesExt) : nullptr);
+  if (!fn) return VK_ERROR_EXTENSION_NOT_PRESENT;
+  if (!s || !s->active || !pInfo || pInfo->imageIndexCount == 0 || !pInfo->pImageIndices) {
+    return fn(dev, pReleaseInfoPtr);
+  }
+  if (s->virtImgs.size() >= s->realImgs.size()) {
+    return fn(dev, pReleaseInfoPtr);
+  }
+  std::vector<uint32_t> realIndices(pInfo->imageIndexCount);
+  {
+    std::lock_guard<std::mutex> alk(s->acqMu);
+    for (uint32_t i = 0; i < pInfo->imageIndexCount; i++) {
+      uint32_t vIdx = pInfo->pImageIndices[i];
+      if (vIdx < s->virtToReal.size()) {
+        realIndices[i] = s->virtToReal[vIdx];
+        s->virtBusy[vIdx] = false;
+      } else {
+        realIndices[i] = vIdx;
+      }
+      if (s->dbgLog && !s->loggedFrame0) {
+        LOGF("Frame0 release%s: virtIdx=%u -> realIdx=%u", isKhr ? "KHR" : "EXT", vIdx, realIndices[i]);
+      }
+    }
+  }
+  VelaReleaseSwapchainImagesInfo localInfo = *pInfo;
+  localInfo.pImageIndices = realIndices.data();
+  return fn(dev, &localInfo);
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL vl_ReleaseSwapchainImagesExt(VkDevice dev, const void* pReleaseInfo) {
+  return vl_ReleaseSwapchainImagesImpl(dev, pReleaseInfo, false);
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL vl_ReleaseSwapchainImagesKhr(VkDevice dev, const void* pReleaseInfo) {
+  return vl_ReleaseSwapchainImagesImpl(dev, pReleaseInfo, true);
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL vl_AcquireNextImage(VkDevice dev, VkSwapchainKHR sc, uint64_t timeout, VkSemaphore sem, VkFence fence, uint32_t* pIdx) {
+  DevData* d = nullptr; std::shared_ptr<SwapState> s;
+  {
+    std::lock_guard<std::mutex> lk(gMu);
+    d = gDev[dispKey(dev)];
+    auto it = gSwap.find(sc);
+    if (it != gSwap.end()) s = it->second;
+  }
+  VkResult r = d->acquireNextImage(dev, sc, timeout, sem, fence, pIdx);
+  if (s) {
+    mapAcquiredIndexToVirt(s.get(), r, pIdx);
+    return handleAcquireResult(d, s.get(), r, pIdx, "acquireNextImage");
+  }
+  return r;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL vl_AcquireNextImage2(VkDevice dev, const VkAcquireNextImageInfoKHR* pInfo, uint32_t* pIdx) {
+  DevData* d = nullptr; std::shared_ptr<SwapState> s;
+  {
+    std::lock_guard<std::mutex> lk(gMu);
+    d = gDev[dispKey(dev)];
+    if (pInfo) {
+      auto it = gSwap.find(pInfo->swapchain);
+      if (it != gSwap.end()) s = it->second;
+    }
+  }
+  VkResult r = d->acquireNextImage2(dev, pInfo, pIdx);
+  if (s) {
+    mapAcquiredIndexToVirt(s.get(), r, pIdx);
+    return handleAcquireResult(d, s.get(), r, pIdx, "acquireNextImage2");
+  }
+  return r;
+}
+
+static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresentInfoKHR* pPI) {
+  //This creates smart pointers to PassSwap and SwapState, the former is what is used to connect a
+  //render pass to SWapChain and the latter report on the state of the swapchain. VK_SUCCESS assumes it is healthy.
+  DevData* d = nullptr; std::shared_ptr<SwapState> sSp; std::shared_ptr<PassSwap> psSp; bool anyActive = false;
+  {
+  	//This mutex is created to acquire a lock every time to access DevData.
+    std::lock_guard<std::mutex> lock(gMu);
+    d = gDev[dispKey(q)];
+    anyActive = !gSwap.empty();
+    if (pPI->swapchainCount >= 1) {
+      auto it = gSwap.find(pPI->pSwapchains[0]);
+      if (it != gSwap.end()) sSp = it->second;
+      else {
+        auto pit = gPassSwap.find(pPI->pSwapchains[0]);
+        if (pit != gPassSwap.end()) psSp = pit->second;
+      }
+    }
+  }
+  std::unique_lock<std::mutex> opLk;
+  SwapState* s = nullptr;
+  if (sSp) {
+    opLk = std::unique_lock<std::mutex>(sSp->opMu);
+    if (sSp->active) s = sSp.get();
+    else opLk.unlock();
+  }
+  PassSwap* ps = psSp.get();
+  
+  if (!s || !s->active || pPI->swapchainCount != 1) {
+    bool triggerOod = false;
+    if (ps && !anyActive) {
+      double now = now_ms();
+      //stub
+    }
+    VkResult pr = d->queuePresent(q, pPI);
+    if (triggerOod && (pr == VK_SUCCESS || pr == VK_SUBOPTIMAL_KHR)) {
+      if (d && d->devWaitIdle) d->devWaitIdle(d->dev);
+      if (pPI->pResults && pPI->swapchainCount >= 1) pPI->pResults[0] = VK_ERROR_OUT_OF_DATE_KHR;
+      return VK_ERROR_OUT_OF_DATE_KHR;
+    }
+    return pr;
+  }
+
+  uint32_t vIdx = pPI->pImageIndices[0];
+  uint32_t idx = vIdx;
+  if (s->virtImgs.size() < s->realImgs.size()) {
+    std::lock_guard<std::mutex> alk(s->acqMu);
+    if (vIdx < s->virtToReal.size()) {
+      idx = s->virtToReal[vIdx];
+      s->virtBusy[vIdx] = false;
+    }
+  }
+  if (vIdx >= s->virtImgs.size() || idx >= s->realImgs.size()) {
+    LOGF("queuePresent OOB index vIdx=%u (nVirt=%zu) idx=%u (nReal=%zu) -> passthrough",
+         vIdx, s->virtImgs.size(), idx, s->realImgs.size());
+    return d->queuePresent(q, pPI);
+  }
+  if (!s->loggedFrame0) {
+    s->loggedFrame0 = true;
+    if (s->dbgLog) {
+      LOGF("Frame0 present entered: vIdx=%u rIdx=%u %ux%u->%ux%u srEnabled=%d",
+           vIdx, idx, s->inW, s->inH, s->outW, s->outH, (int)s->srEnabled);
+    }
+  }
+  VkImage vImg = s->virtImgs[vIdx];
+  VkImage rImg = s->realImgs[idx];
+
+  //It DOES apply AA here, i just want to get the poll stuff out of queue present, and move as much as I can out as possible
 
   auto maskPresentRes = [&](VkResult pr, VkPresentInfoKHR* piPtr) -> VkResult {
     if (pr == VK_SUBOPTIMAL_KHR && isExpectedSuboptimal(d, s)) {
@@ -5095,17 +4442,13 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
   /* Ensure semDone[idx] and cbUnpack[p] are completely idle before reuse (eliminates WSI semaphore race) */
   auto waitUnpackSlotReady = [&](int pSlot) {
     if (s->unpackInFlight[pSlot]) {
-      if (d->waitFences(d->dev, 1, &s->fenceUnpack[pSlot], VK_TRUE, 1000000000ULL) == VK_SUCCESS) {
-        advanceAtomicMax(s->unpackDoneGen[pSlot], s->unpackSubmitGen[pSlot].load(std::memory_order_acquire));
-      }
+      d->waitFences(d->dev, 1, &s->fenceUnpack[pSlot], VK_TRUE, 1000000000ULL);
       s->unpackInFlight[pSlot] = false;
     }
     if (idx < s->imgLastParity.size()) {
       int lp = s->imgLastParity[idx];
       if (lp >= 0 && lp != pSlot && s->unpackInFlight[lp]) {
-        if (d->waitFences(d->dev, 1, &s->fenceUnpack[lp], VK_TRUE, 1000000000ULL) == VK_SUCCESS) {
-          advanceAtomicMax(s->unpackDoneGen[lp], s->unpackSubmitGen[lp].load(std::memory_order_acquire));
-        }
+        d->waitFences(d->dev, 1, &s->fenceUnpack[lp], VK_TRUE, 1000000000ULL);
         s->unpackInFlight[lp] = false;
       }
     }
@@ -5173,8 +4516,6 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
     VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, wCnt, wSems,
                     wStagesPtr, 1, &s->cbUnpack[pSlot], 1, &sigSem};
     d->queueSubmit(q, 1, &si, s->fenceUnpack[pSlot]);
-    uint64_t ug = s->unpackSubmitGen[pSlot].fetch_add(1ULL, std::memory_order_acq_rel) + 1ULL;
-    recordVirtReaderUnpack(pSlot, ug);
     s->unpackInFlight[pSlot] = true;
     if (idx < s->imgLastParity.size()) s->imgLastParity[idx] = pSlot;
   };
@@ -5237,30 +4578,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
     }
   }
 
-  /* Live OFF bypass: fast GPU bilinear blit vImg -> rImg for instant zero-restart A/B comparison */
-  if (!s->srEnabled) {
-    int p = s->parity;
-    s->parity = p ^ 1;
-    submitFallbackBlit(p, true);
 
-    VkPresentInfoKHR pi = *pPI;
-    uint32_t realPresentIdx = idx;
-    pi.pImageIndices = &realPresentIdx;
-    pi.waitSemaphoreCount = 1;
-    pi.pWaitSemaphores = &s->semDone[idx];
-    if (!s->statusPath.empty() && !s->wroteBypassStatus) {
-      s->wroteBypassStatus = true;
-      s->lastStatusWrite = now_ms();
-      writeSrStatus(s->statusPath, "bypass", "off", s->inW, s->inH, s->outW, s->outH, 0.0, s->activeSock, false, s->streamDeblock);
-    }
-    VkResult pr = maskPresentRes(d->queuePresent(q, &pi), &pi);
-    if ((s->wantRecreateToPass || s->wantRecreateToNpu) && !s->sentRecreateOod && (pr == VK_SUCCESS || pr == VK_SUBOPTIMAL_KHR)) {
-      s->sentRecreateOod = true;
-      if (pPI->pResults && pPI->swapchainCount >= 1) pPI->pResults[0] = VK_ERROR_OUT_OF_DATE_KHR;
-      return VK_ERROR_OUT_OF_DATE_KHR;
-    }
-    return pr;
-  }
 
   /* 0.00ms NPU GPU Enhance / EWA-Jinc2 fast path (native 1080p enhance OR 900p->1080p when FG active / enhance / no 960p graph) */
   if (s->is900SsaaCapable && useGpuEnhance != s->prevFgLive900) {
@@ -5407,6 +4725,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
     }
   };
 
+   //Enhance GPU shader path
   if (useGpuEnhance) {
     int p = s->parity;
     s->parity = p ^ 1;
@@ -5659,8 +4978,6 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
     VkSubmitInfo siE{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, pPI->waitSemaphoreCount, pPI->pWaitSemaphores,
                      wStagesPtr, 1, &cb, 1, &sigSem};
     d->queueSubmit(q, 1, &siE, s->fenceUnpack[p]);
-    uint64_t ug = s->unpackSubmitGen[p].fetch_add(1ULL, std::memory_order_acq_rel) + 1ULL;
-    recordVirtReaderUnpack(p, ug);
     s->unpackInFlight[p] = true;
     if (idx < s->imgLastParity.size()) s->imgLastParity[idx] = p;
 
@@ -5691,12 +5008,9 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
 
   /* Helper to record GPU pack (vImg -> npuBuf[in[slot]], with fused R16F L0 luma output when T-NPUSR v2 active!) */
   int hdrPqPackBit = s->isHdr10Pq ? 2 : 0;
-  uint64_t lastPackGen[2] = {0ULL, 0ULL};
   auto submitPack = [&](int sl, VkSemaphore sigPackSem) {
     if (s->packInFlight[sl]) {
-      if (d->waitFences(d->dev, 1, &s->fencePack[sl], VK_TRUE, 1000000000ULL) == VK_SUCCESS) {
-        advanceAtomicMax(s->packDoneGen[sl], s->packSubmitGen[sl].load(std::memory_order_acquire));
-      }
+      d->waitFences(d->dev, 1, &s->fencePack[sl], VK_TRUE, 1000000000ULL);
       s->packInFlight[sl] = false;
       if (s->pqLutStageSlot == sl && s->pqLutStageBuf != VK_NULL_HANDLE) {
         d->destroyBuffer(d->dev, s->pqLutStageBuf, nullptr); s->pqLutStageBuf = VK_NULL_HANDLE;
@@ -5779,7 +5093,8 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
                                               VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT);
       d->cmdBarrier(s->cbPack[sl], VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, nullptr, 0, nullptr, 1, &dbBar);
     }
-
+    
+	//s2d4 packing path
     if (s->isS2d4) {
       int edgeOnlyBit = (effPreAA && s->edgeAA >= 2) ? 4 : 0;
       int packFlags = (effPreAA ? 1 : 0) | hdrPqPackBit | (useFast ? (fusedLuma ? (s->packLumaMode << 2) : 0) : edgeOnlyBit);
@@ -5879,9 +5194,6 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
                      (sigPackSem != VK_NULL_HANDLE) ? 1u : 0u,
                      (sigPackSem != VK_NULL_HANDLE) ? &sigPackSem : nullptr};
     d->queueSubmit(q, 1, &si1, s->fencePack[sl]);
-    uint64_t pg = s->packSubmitGen[sl].fetch_add(1ULL, std::memory_order_acq_rel) + 1ULL;
-    lastPackGen[sl] = pg;
-    recordVirtReaderPack(sl, pg);
     s->packInFlight[sl] = true;
   };
 
@@ -6243,10 +5555,6 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
                      (waitPackSem != VK_NULL_HANDLE) ? &wPackStage : nullptr,
                      1, &s->cbUnpack[p], 1, &sigSem};
     d->queueSubmit(q, 1, &si2, s->fenceUnpack[p]);
-    if (doScRgbPipe || wantCompare) {
-      uint64_t ug = s->unpackSubmitGen[p].fetch_add(1ULL, std::memory_order_acq_rel) + 1ULL;
-      recordVirtReaderUnpack(p, ug);
-    }
     s->unpackInFlight[p] = true;
     if (idx < s->imgLastParity.size()) s->imgLastParity[idx] = p;
   };
@@ -6289,7 +5597,6 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
       submitPack(0, VK_NULL_HANDLE);
       submitFlow(0);
       VkResult wfRc = d->waitFences(d->dev, 1, &s->fencePack[0], VK_TRUE, 1000000000ULL);
-      if (wfRc == VK_SUCCESS) advanceAtomicMax(s->packDoneGen[0], s->packSubmitGen[0].load(std::memory_order_acquire));
       s->packInFlight[0] = false;
       double tn0 = now_ms();
       int rc = -1;
@@ -6382,15 +5689,12 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
     submitPack(0, VK_NULL_HANDLE);
     submitFlow(0);
     VkResult wfRc = d->waitFences(d->dev, 1, &s->fencePack[0], VK_TRUE, 1000000000ULL);
-    if (wfRc == VK_SUCCESS) advanceAtomicMax(s->packDoneGen[0], s->packSubmitGen[0].load(std::memory_order_acquire));
     s->packInFlight[0] = false;
     double t1 = now_ms();
     waitMs = t1 - t0;
     int prevP = p ^ 1;
     if (s->unpackInFlight[prevP]) {
-      if (d->waitFences(d->dev, 1, &s->fenceUnpack[prevP], VK_TRUE, 1000000000ULL) == VK_SUCCESS) {
-        advanceAtomicMax(s->unpackDoneGen[prevP], s->unpackSubmitGen[prevP].load(std::memory_order_acquire));
-      }
+      d->waitFences(d->dev, 1, &s->fenceUnpack[prevP], VK_TRUE, 1000000000ULL);
       s->unpackInFlight[prevP] = false;
     }
     fsr4npu_stats nst{};
@@ -6438,7 +5742,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
    * cbPack -> RIFE NPU -> cbWarp critical path isn't stalled by ~0.45 ms of cbFlow! */
   if (!fgLive) {
     if (deferKickSl >= 0) {
-      kickSrAsync(s, deferKickSl, deferKickFence, 0ULL, lastPackGen[deferKickSl]);
+      kickSrAsync(s, deferKickSl, deferKickFence, 0ULL);
       deferKickSl = -1;
     }
     if (deferFlowSl >= 0) {
@@ -6446,7 +5750,6 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
       deferFlowSl = -1;
     }
   }
-  virtRelease.release();
   VkPresentInfoKHR pi = *pPI;
   uint32_t realPresentIdx = idx;
   pi.pImageIndices = &realPresentIdx;
@@ -6457,7 +5760,7 @@ static VKAPI_ATTR VkResult VKAPI_CALL vl_QueuePresent(VkQueue q, const VkPresent
                           s->cw->fgActiveNow.load(std::memory_order_acquire) != 0 &&
                           s->cw->fgBypassNow.load(std::memory_order_acquire) == 0)
                          ? s->cw->fgPresentSeq.load(std::memory_order_acquire) : 0ULL;
-  if (deferKickSl >= 0) kickSrAsync(s, deferKickSl, deferKickFence, targetFgSeq, lastPackGen[deferKickSl]);
+  if (deferKickSl >= 0) kickSrAsync(s, deferKickSl, deferKickFence, targetFgSeq);
   if (deferFlowSl >= 0) submitFlow(deferFlowSl);
   return pr;
 }
